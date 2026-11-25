@@ -21,16 +21,23 @@
  *                             Emergency Disarm.
  * 
  * [TOMBOL L] - MENU KOMBINASI DARAT (Harus kondisi Disarmed):
- * - Tahan L + Trim Aileron Kanan = Pindah Slot Memori Kendaraan (1-10)
- * - Tahan L + Trim Elevator Bawah= Ganti Tipe Motor (ESC Brushless / MOSFET)
- * - Tahan L + Trim Elevator Atas = Ganti Mode (1:Normal / 2:Glider / 3:Jet / 4:Mobil)
- * - Tahan L + Trim Aileron Kiri  = Simpan Pengaturan (Save EEPROM)
+ * - Tahan L + Ketuk Trim Aileron Kanan = Geser Slot Naik (1 -> 10 -> 1, Nada Naik)
+ * - Tahan L + Ketuk Trim Aileron Kiri  = Geser Slot Turun (10 -> 1 -> 10, Nada Turun)
+ *   (Lepas L untuk mengonfirmasi slot: LCD berkedip & bip sesuai jumlah + nada slot)
+ * - Tahan L + Trim Elevator Bawah      = Ganti Tipe Motor (ESC Brushless / MOSFET)
+ * - Tahan L + Trim Elevator Atas       = Ganti Mode (1:Normal / 2:Glider / 3:Jet / 4:Mobil)
+ * - Tahan L + Tekan R                  = Simpan Pengaturan (Save EEPROM)
  * 
  * [TOMBOL L] - RESET TRIM INSTAN:
  * - Saat di Darat (Disarmed): Klik L dengan cepat (< 400ms).
  * - Saat di Udara (Armed)   : Klik L kapan saja, semua trim langsung kembali nol.
  * 
- * [TOMBOL L + R] - MODE BINDING (10 DETIK):
+ * [TOMBOL TRIM] - NADA PINTAR (Aktif di Darat & Udara):
+ * - Rudder/Elevator/Aileron : Nada makin tinggi saat menjauhi tengah (1500-3200Hz),
+ *                             nada rendah (1000Hz) + jeda 400ms tepat di titik netral (0).
+ * - Throttle                : Nada standar 2500Hz.
+ * 
+ * [TOMBOL L + R SAAT POWER ON] - MODE BINDING (10 DETIK):
  * - Tahan L dan R bersamaan saat menyalakan remote untuk menjodohkan RX baru.
  * ============================================================================
  */
@@ -77,14 +84,12 @@ const uint8_t MAX_MODELS = 10;      // Kapasitas maksimal slot memori di EEPROM
 // ============================================================================
 // 2. STRUKTUR DATA KOMUNIKASI RADIO (WAJIB 100% IDENTIK DENGAN RX)
 // ============================================================================
-// Paket Data Binding (Hanya dipakai 10 detik pertama saat menahan tombol L+R)
 struct BindPayload {
   byte pipeAddr[5];  // Alamat rahasia 5 byte untuk RX
   uint8_t opChannel; // Angka bibit channel FHSS (20-94)
   uint8_t checkSum;  // Verifikasi XOR agar RX tidak menangkap sinyal nyasar
 };
 
-// Paket Data Kendali Utama (Dikirim 33x per detik ke RX)
 struct ControlData {
   uint8_t throttle;  // Nilai gas + trim (0 s/d 255)
   int8_t  rudder;    // Nilai rudder + trim (-127 s/d 127)
@@ -96,7 +101,6 @@ struct ControlData {
 };
 ControlData txData;
 
-// Paket Data Telemetri (Diterima balik dari RX via AckPayload)
 struct TelemetryData {
   uint8_t batteryStatus;  // 0 = Normal, 1 = Baterai RX Lemah (Low Batt)
   uint8_t failsafeActive; // 0 = Terkendali, 1 = RX sedang Failsafe
@@ -119,7 +123,6 @@ const uint8_t FHSS_LEN = 4;
 uint8_t fhssChannels[FHSS_LEN];
 uint8_t hopIndex = 0;
 
-// Meracik 4 saluran FHSS dari 1 angka bibit (Loncat 23 channel di rentang Ch 20-99)
 void generateFHSSChannels(uint8_t seed) {
   for (uint8_t i = 0; i < FHSS_LEN; i++) {
     fhssChannels[i] = 20 + ((seed - 20 + (i * 23)) % 80);
@@ -127,7 +130,7 @@ void generateFHSSChannels(uint8_t seed) {
   hopIndex = 0;
 }
 
-// Memori Geseran Trim (-127 s/d 127)
+// Memori Geseran Trim (-126 s/d 126, selalu genap agar pasti menyentuh 0)
 int throttleTrim = 0;
 int rudderTrim   = 0;
 int elevatorTrim = 0;
@@ -139,22 +142,34 @@ unsigned long lastAckTime = 0;        // Waktu terakhir RX membalas ACK
 
 bool isArmed = false; // Wajib false (Terkunci) saat remote baru dinyalakan
 
-// --- Manajemen Buzzer Non-Blocking ---
-bool buzzerActive         = false;
-uint8_t beepState         = 0;
-unsigned long beepTimer   = 0;
-unsigned int beepInterval = 0;
+// --- Manajemen Buzzer Non-Blocking Multi-Nada ---
+bool buzzerActive          = false;
+uint8_t beepState          = 0; // 0=Diam, 1=Bunyi, 2=Jeda antar bip
+uint8_t beepRemaining      = 0; // Sisa hitungan bip
+unsigned long beepTimer    = 0;
+unsigned int beepOnDur     = 0;
+unsigned int beepOffDur    = 0;
 
-// Opsi Hardware Buzzer:
+// Opsi Hardware & Pengaturan Nada Buzzer:
 const bool PAKE_BUZZER_PASIF = true; // Ubah ke false jika memakai buzzer aktif (DC biasa)
-const int FREKUENSI_BUZZER   = 2500; // Nada buzzer (khusus buzzer pasif)
+const int FREKUENSI_BUZZER   = 2500; // Nada standar (Arming, Alarm, Throttle Trim)
+const int FREK_TRIM_NETRAL   = 1000; // Nada rendah khusus titik netral (0) Trim
+const int FREK_TRIM_MIN      = 1500; // Nada trim paling dekat tengah (±2)
+const int FREK_TRIM_MAX      = 3200; // Nada trim posisi ekstrem (±126)
+
+// Tangga Nada Mayor C6 - E7 untuk penanda Slot 1 s/d Slot 10
+const int SLOT_NOTES[MAX_MODELS] = {
+  1047, 1175, 1319, 1397, 1568, 1760, 1976, 2093, 2349, 2637
+};
+
+int activeBeepFreq = FREKUENSI_BUZZER;
 
 // ============================================================================
 // 4. FUNGSI KENDALI AUDIO (BUZZER) & VISUAL (LED MERAH/HIJAU)
 // ============================================================================
 void nyalakanBuzzer(bool nyala) {
   if (nyala) {
-    if (PAKE_BUZZER_PASIF) tone(PIN_BUZZER, FREKUENSI_BUZZER);
+    if (PAKE_BUZZER_PASIF) tone(PIN_BUZZER, activeBeepFreq);
     else digitalWrite(PIN_BUZZER, HIGH);
   } else {
     if (PAKE_BUZZER_PASIF) noTone(PIN_BUZZER);
@@ -162,55 +177,66 @@ void nyalakanBuzzer(bool nyala) {
   }
 }
 
-// Bip tunggal non-blocking (aman dipanggil saat terbang/jalan)
-void beep(unsigned int duration) {
-  if (beepState != 0) return;
-  beepState = 1;
-  beepInterval = duration;
-  beepTimer = millis();
-  buzzerActive = true;
+// Mesin pemutar pola bip non-blocking (1x hingga banyak bip dengan frekuensi kustom)
+void playBeepPattern(uint8_t count, unsigned int onMs, unsigned int offMs, int freq, bool forceOverride = false) {
+  if (count == 0) return;
+  if (beepState != 0 && !forceOverride) return;
+
+  activeBeepFreq = freq;
+  beepRemaining  = count;
+  beepOnDur      = onMs;
+  beepOffDur     = offMs;
+  beepState      = 1;
+  beepTimer      = millis();
+  buzzerActive   = true;
+  nyalakanBuzzer(true);
 }
 
-// Bip ganda non-blocking (notifikasi ganti menu)
-void beepDouble() {
-  if (beepState != 0) return;
-  beepState = 3;
-  beepInterval = 100;
-  beepTimer = millis();
-  buzzerActive = true;
+// Bip tunggal standar non-blocking
+void beep(unsigned int duration) {
+  playBeepPattern(1, duration, 0, FREKUENSI_BUZZER, false);
+}
+
+// Bip tunggal dengan nada kustom non-blocking
+void beepTone(unsigned int duration, int freq, bool forceOverride = false) {
+  playBeepPattern(1, duration, 0, freq, forceOverride);
+}
+
+// Bip ganda cepat non-blocking (notifikasi ganti menu motor)
+void beepDouble(bool forceOverride = false) {
+  playBeepPattern(2, 100, 80, FREKUENSI_BUZZER, forceOverride);
+}
+
+// Bip berulang non-blocking (untuk konfirmasi jumlah slot & mode)
+void beepMulti(uint8_t count, int freq, unsigned int onMs = 80, unsigned int offMs = 130) {
+  playBeepPattern(count, onMs, offMs, freq, true);
 }
 
 // Pemroses buzzer & LED di latar belakang (dipanggil tiap putaran loop)
 void handleAudioVisual() {
   unsigned long m = millis();
-  bool isBuzzerOn = false;
+  bool isBuzzerOn = (beepState == 1);
 
-  if (beepState > 0) {
-    if (beepState == 1 || beepState == 3) {
-      nyalakanBuzzer(true);
-      isBuzzerOn = true;
-    } else {
+  if (beepState == 1) {
+    if (m - beepTimer >= beepOnDur) {
       nyalakanBuzzer(false);
       isBuzzerOn = false;
-    }
-    
-    if (m - beepTimer >= beepInterval) {
-      if (beepState == 1) {
-        nyalakanBuzzer(false);
-        beepState = 0;
-        buzzerActive = false;
-        isBuzzerOn = false;
-      } else if (beepState == 3) {
-        nyalakanBuzzer(false);
+      if (beepRemaining > 1) {
+        beepRemaining--;
         beepState = 2;
-        beepInterval = 80;
         beepTimer = m;
-        isBuzzerOn = false;
-      } else if (beepState == 2) {
-        beepState = 1;
-        beepInterval = 100;
-        beepTimer = m;
+      } else {
+        beepRemaining = 0;
+        beepState     = 0;
+        buzzerActive  = false;
       }
+    }
+  } else if (beepState == 2) {
+    if (m - beepTimer >= beepOffDur) {
+      beepState  = 1;
+      beepTimer  = m;
+      nyalakanBuzzer(true);
+      isBuzzerOn = true;
     }
   } else {
     buzzerActive = false;
@@ -227,7 +253,8 @@ void handleAudioVisual() {
 }
 
 // Bip blocking (hanya aman dipanggil saat setup / kondisi darat Disarmed)
-void beepBlocking(unsigned int duration) {
+void beepBlocking(unsigned int duration, int freq = FREKUENSI_BUZZER) {
+  activeBeepFreq = freq;
   nyalakanBuzzer(true);
   digitalWrite(PIN_LED_MERAH, LOW);
   delay(duration);
@@ -242,6 +269,12 @@ int getSlotOffset(uint8_t slot) {
   return 100 + ((slot - 1) * 15); // Slot 1 mulai di alamat 100, lebar 15 byte per slot
 }
 
+// Pastikan nilai trim dari EEPROM selalu berada di rentang genap (-126 s/d 126)
+int sanitizeTrim(int val) {
+  val = constrain(val, -126, 126);
+  return (val / 2) * 2;
+}
+
 void saveConfigToSlot() {
   int offset = getSlotOffset(currentSlot);
   EEPROM.update(offset + 7,  activeMode);
@@ -251,6 +284,9 @@ void saveConfigToSlot() {
   EEPROM.update(offset + 11, (uint8_t)(aileronTrim + 128));
   EEPROM.update(offset + 12, activeMotorType);
 
+  // Hentikan antrean suara non-blocking sebelum bunyi konfirmasi simpan
+  beepState = 0; beepRemaining = 0; buzzerActive = false;
+
   beepBlocking(100); delay(150);
   beepBlocking(100); delay(150);
   beepBlocking(300);
@@ -259,7 +295,7 @@ void saveConfigToSlot() {
   Serial.println(currentSlot);
 }
 
-void loadModel(uint8_t slot) {
+void loadModel(uint8_t slot, bool isStartup = false) {
   int offset = getSlotOffset(slot);
 
   // Jika segel 0xAA belum ada, format slot baru dengan alamat & channel acak
@@ -286,19 +322,22 @@ void loadModel(uint8_t slot) {
   generateFHSSChannels(activeChannel);
 
   activeMode      = EEPROM.read(offset + 7);
-  throttleTrim    = (int)EEPROM.read(offset + 8) - 128;
-  rudderTrim      = (int)EEPROM.read(offset + 9) - 128;
-  elevatorTrim    = (int)EEPROM.read(offset + 10) - 128;
-  aileronTrim     = (int)EEPROM.read(offset + 11) - 128;
+  throttleTrim    = sanitizeTrim((int)EEPROM.read(offset + 8) - 128);
+  rudderTrim      = sanitizeTrim((int)EEPROM.read(offset + 9) - 128);
+  elevatorTrim    = sanitizeTrim((int)EEPROM.read(offset + 10) - 128);
+  aileronTrim     = sanitizeTrim((int)EEPROM.read(offset + 11) - 128);
   activeMotorType = EEPROM.read(offset + 12);
 
   EEPROM.update(50, slot); // Simpan slot terakhir yang dipakai di alamat 50
   currentSlot = slot;
 
-  // Bip sejumlah nomor slot aktif
-  for (int i = 0; i < slot; i++) {
-    beepBlocking(100);
-    delay(200);
+  // Saat booting awal boleh blocking; saat pindah slot di loop gunakan non-blocking
+  if (isStartup) {
+    int slotFreq = SLOT_NOTES[slot - 1];
+    for (int i = 0; i < slot; i++) {
+      beepBlocking(80, slotFreq);
+      delay(130);
+    }
   }
 
   Serial.print(F("[EEPROM] Berhasil Load Slot: ")); Serial.print(slot);
@@ -327,6 +366,7 @@ void executeBindingProcess() {
   bp.opChannel = activeChannel;
   bp.checkSum  = activeChannel ^ bp.pipeAddr[0] ^ bp.pipeAddr[4];
 
+  activeBeepFreq = FREKUENSI_BUZZER;
   unsigned long bindStartTime = millis();
   while (millis() - bindStartTime < 10000) {
     radio.write(&bp, sizeof(BindPayload));
@@ -344,6 +384,11 @@ void executeBindingProcess() {
 
   digitalWrite(PIN_LED_HIJAU, LOW);
   beepBlocking(500);
+
+  // Tunggu tombol L & R dilepas agar tidak langsung memicu Save EEPROM saat masuk loop
+  while (digitalRead(PIN_BTN_L) == LOW || digitalRead(PIN_BTN_R) == LOW) {
+    delay(10);
+  }
   Serial.println(F("[BIND] Selesai! Kembali ke Frekuensi Operasional."));
 }
 
@@ -387,7 +432,7 @@ void setup() {
   // Muat slot terakhir yang dipakai dari EEPROM
   uint8_t lastSlot = EEPROM.read(50);
   if (lastSlot < 1 || lastSlot > MAX_MODELS) lastSlot = 1;
-  loadModel(lastSlot);
+  loadModel(lastSlot, true);
 
   // Inisialisasi NRF24L01
   if (!radio.begin()) {
@@ -453,12 +498,47 @@ void loop() {
     bool btnL = (digitalRead(PIN_BTN_L) == LOW);
     bool btnR = (digitalRead(PIN_BTN_R) == LOW);
 
-    // --- C. LOGIKA TOMBOL R (ARMING / DISARMING / EMERGENCY DISARM) ---
+    // Status pengunci tombol bahu L & R
     static unsigned long btnRPressTime = 0;
-    static bool btnRWasPressed = false;
-    static bool disarmHandled  = false;
+    static bool btnRWasPressed         = false;
+    static bool disarmHandled          = false;
 
-    if (btnR && !btnL) {
+    static bool btnLWasPressed         = false;
+    static unsigned long btnLPressTime = 0;
+    static unsigned long lastMenuTime  = 0;
+    static bool menuExecuted           = false;
+    static bool menuTrimReleased       = true;
+    static bool slotPendingLoad        = false;
+    static uint8_t pendingSlot         = 1;
+
+    static bool comboLRHandled         = false;
+    const unsigned long SHORT_CLICK_MAX = 400;
+
+    // Reset pengunci L+R hanya setelah kedua tombol benar-benar dilepas (Anti Salah-Arm)
+    if (!btnL && !btnR && comboLRHandled) {
+      comboLRHandled = false;
+      btnRWasPressed = false;
+      btnLWasPressed = false;
+    }
+
+    // --- C0. KOMBINASI TOMBOL L + R (SIMPAN EEPROM KHUSUS SAAT DISARMED) ---
+    if (btnL && btnR) {
+      if (!comboLRHandled) {
+        if (!isArmed && !slotPendingLoad) {
+          saveConfigToSlot();
+        }
+        // Kunci seluruh status tombol sampai L dan R sama-sama dilepas
+        // (Jika sedang ARMED, blok ini otomatis mengabaikan L+R dengan aman)
+        comboLRHandled = true;
+        menuExecuted   = true;
+        btnLWasPressed = true;
+        btnRWasPressed = true;
+        disarmHandled  = true;
+      }
+    }
+
+    // --- C. LOGIKA TOMBOL R (ARMING / DISARMING / EMERGENCY DISARM) ---
+    if (btnR && !btnL && !comboLRHandled) {
       if (!btnRWasPressed) {
         btnRPressTime  = currentMillis;
         btnRWasPressed = true;
@@ -490,22 +570,19 @@ void loop() {
         Serial.println(F("[MOTOR] EMERGENCY DISARM! (Tahan 0.6s)"));
         disarmHandled = true;
       }
-    } else if (!btnR) {
+    } else if (!btnR && !comboLRHandled) {
       btnRWasPressed = false;
     }
 
     // --- D. LOGIKA TOMBOL L (RESET TRIM & MENU KONFIGURASI DARAT) ---
-    static bool btnLWasPressed = false;
-    static unsigned long btnLPressTime = 0;
-    static unsigned long lastMenuTime  = 0;
-    static bool menuExecuted = false;
-    const unsigned long SHORT_CLICK_MAX = 400;
-
-    if (btnL && !btnR) {
+    if (btnL && !btnR && !comboLRHandled) {
       if (!btnLWasPressed) {
-        btnLWasPressed = true;
-        btnLPressTime  = currentMillis;
-        menuExecuted   = false;
+        btnLWasPressed   = true;
+        btnLPressTime    = currentMillis;
+        menuExecuted     = false;
+        menuTrimReleased = (rawTrim >= 900);
+        slotPendingLoad  = false;
+        pendingSlot      = currentSlot;
 
         if (isArmed) {
           // Reset trim instan saat sedang Armed
@@ -516,37 +593,55 @@ void loop() {
         }
       }
 
-      // Menu kombinasi darat (Tahan L + Tombol Trim)
-      if (!isArmed && !menuExecuted) {
-        if (rawTrim < 900 && (currentMillis - lastMenuTime > 500)) {
-          if (rawTrim > 460 && rawTrim < 530) { // Aileron Kanan -> Ganti Slot (1-10)
-            currentSlot = (currentSlot % MAX_MODELS) + 1;
-            loadModel(currentSlot);
-            radio.setChannel(fhssChannels[hopIndex]);
-            radio.openWritingPipe(activePipe);
-            triggerAnimSlot(currentSlot);
-            menuExecuted = true; lastMenuTime = currentMillis;
-          } else if (rawTrim > 380 && rawTrim < 450) { // Elevator Bawah -> Ganti ESC/MOSFET
+      // Menu kombinasi darat (Tahan L + Ketuk Tombol Trim berulang kali)
+      if (!isArmed) {
+        if (rawTrim >= 900) {
+          menuTrimReleased = true; // Siap menerima ketukan trim berikutnya
+        } else if (menuTrimReleased && (currentMillis - lastMenuTime >= 180)) {
+          if (rawTrim > 460 && rawTrim < 530) { // Aileron Kanan -> Geser Slot Naik (1->10->1)
+            pendingSlot     = (pendingSlot % MAX_MODELS) + 1;
+            slotPendingLoad = true;
+            menuExecuted    = true;
+            menuTrimReleased = false;
+            lastMenuTime    = currentMillis;
+            beepTone(45, SLOT_NOTES[pendingSlot - 1], true);
+          } else if (rawTrim > 540 && rawTrim < 610) { // Aileron Kiri -> Geser Slot Turun (10->1->10)
+            pendingSlot     = (pendingSlot == 1) ? MAX_MODELS : (pendingSlot - 1);
+            slotPendingLoad = true;
+            menuExecuted    = true;
+            menuTrimReleased = false;
+            lastMenuTime    = currentMillis;
+            beepTone(45, SLOT_NOTES[pendingSlot - 1], true);
+          } else if (!slotPendingLoad && rawTrim > 380 && rawTrim < 450) { // Elevator Bawah -> Ganti ESC/MOSFET
             activeMotorType = (activeMotorType == 0) ? 1 : 0;
             triggerAnimMotor(activeMotorType);
-            if (activeMotorType == 0) beep(150);
-            else beepDouble();
-            menuExecuted = true; lastMenuTime = currentMillis;
-          } else if (rawTrim > 300 && rawTrim < 360) { // Elevator Atas -> Ganti Mode (1-4)
+            if (activeMotorType == 0) beepTone(150, FREKUENSI_BUZZER, true);
+            else beepDouble(true);
+            menuExecuted     = true;
+            menuTrimReleased = false;
+            lastMenuTime     = currentMillis;
+          } else if (!slotPendingLoad && rawTrim > 300 && rawTrim < 360) { // Elevator Atas -> Ganti Mode (1-4)
             activeMode = (activeMode % 4) + 1;
-            beepBlocking(400); delay(200);
-            for (int i = 0; i < activeMode; i++) { beepBlocking(100); delay(150); }
-            menuExecuted = true; lastMenuTime = currentMillis;
-          } else if (rawTrim > 540 && rawTrim < 610) { // Aileron Kiri -> Simpan EEPROM
-            saveConfigToSlot();
-            menuExecuted = true; lastMenuTime = currentMillis;
+            beepMulti(activeMode, FREKUENSI_BUZZER, 100, 140);
+            menuExecuted     = true;
+            menuTrimReleased = false;
+            lastMenuTime     = currentMillis;
           }
         }
       }
-    } else if (!btnL) {
+    } else if (!btnL && !comboLRHandled) {
       if (btnLWasPressed) {
-        if (!isArmed && !menuExecuted) {
-          if (currentMillis - btnLPressTime < SHORT_CLICK_MAX) {
+        if (!isArmed) {
+          if (slotPendingLoad) {
+            // Tombol L dilepas setelah memilih slot -> Muat slot & bunyikan konfirmasi non-blocking
+            loadModel(pendingSlot, false);
+            radio.setChannel(fhssChannels[hopIndex]);
+            radio.openWritingPipe(activePipe);
+            triggerAnimSlot(currentSlot);
+            beepMulti(currentSlot, SLOT_NOTES[currentSlot - 1], 80, 130);
+            slotPendingLoad = false;
+          } else if (!menuExecuted && (currentMillis - btnLPressTime < SHORT_CLICK_MAX)) {
+            // Klik pendek tombol L di darat -> Reset semua trim ke nol
             throttleTrim = 0; rudderTrim = 0; elevatorTrim = 0; aileronTrim = 0;
             beep(400);
             Serial.println(F("[TRIM] Reset (Klik Pendek di Darat)!"));
@@ -556,31 +651,63 @@ void loop() {
       }
     }
 
-    // --- E. PEMBACAAN 8 TOMBOL TRIM (RESISTOR LADDER) ---
+    // --- E. PEMBACAAN 8 TOMBOL TRIM (NADA DINAMIS & JEDA NETRAL - AKTIF DARAT & UDARA) ---
     static unsigned long lastTrimProcess = 0;
-    if (!btnL && rawTrim < 900 && (currentMillis - lastTrimProcess > 150)) {
+    static unsigned long trimHoldDelay   = 150;
+
+    if (rawTrim >= 900) {
+      // Saat tombol trim dilepas, kembalikan respon pengulangan normal seketika
+      trimHoldDelay = 150;
+    }
+
+    if (!btnL && !comboLRHandled && rawTrim < 900 && (currentMillis - lastTrimProcess >= trimHoldDelay)) {
       bool trimChanged = false;
+      bool isAxisTrim  = false; // true untuk Rudder/Elevator/Aileron (punya nada tengah & dinamis)
+      int activeAxisVal = 0;
 
       if (rawTrim < 40) {
-        throttleTrim = constrain(throttleTrim + 2, -127, 127); trimChanged = true;
+        int nextVal = constrain(throttleTrim + 2, -126, 126);
+        if (nextVal != throttleTrim) { throttleTrim = nextVal; trimChanged = true; }
       } else if (rawTrim > 80 && rawTrim < 130) {
-        throttleTrim = constrain(throttleTrim - 2, -127, 127); trimChanged = true;
+        int nextVal = constrain(throttleTrim - 2, -126, 126);
+        if (nextVal != throttleTrim) { throttleTrim = nextVal; trimChanged = true; }
       } else if (rawTrim > 140 && rawTrim < 200) {
-        rudderTrim = constrain(rudderTrim - 2, -127, 127);     trimChanged = true;
+        int nextVal = constrain(rudderTrim - 2, -126, 126);
+        if (nextVal != rudderTrim) { rudderTrim = nextVal; trimChanged = true; isAxisTrim = true; activeAxisVal = rudderTrim; }
       } else if (rawTrim > 230 && rawTrim < 290) {
-        rudderTrim = constrain(rudderTrim + 2, -127, 127);     trimChanged = true;
+        int nextVal = constrain(rudderTrim + 2, -126, 126);
+        if (nextVal != rudderTrim) { rudderTrim = nextVal; trimChanged = true; isAxisTrim = true; activeAxisVal = rudderTrim; }
       } else if (rawTrim > 300 && rawTrim < 360) {
-        elevatorTrim = constrain(elevatorTrim + 2, -127, 127); trimChanged = true;
+        int nextVal = constrain(elevatorTrim + 2, -126, 126);
+        if (nextVal != elevatorTrim) { elevatorTrim = nextVal; trimChanged = true; isAxisTrim = true; activeAxisVal = elevatorTrim; }
       } else if (rawTrim > 380 && rawTrim < 450) {
-        elevatorTrim = constrain(elevatorTrim - 2, -127, 127); trimChanged = true;
+        int nextVal = constrain(elevatorTrim - 2, -126, 126);
+        if (nextVal != elevatorTrim) { elevatorTrim = nextVal; trimChanged = true; isAxisTrim = true; activeAxisVal = elevatorTrim; }
       } else if (rawTrim > 460 && rawTrim < 530) {
-        aileronTrim = constrain(aileronTrim + 2, -127, 127);   trimChanged = true;
+        int nextVal = constrain(aileronTrim + 2, -126, 126);
+        if (nextVal != aileronTrim) { aileronTrim = nextVal; trimChanged = true; isAxisTrim = true; activeAxisVal = aileronTrim; }
       } else if (rawTrim > 540 && rawTrim < 610) {
-        aileronTrim = constrain(aileronTrim - 2, -127, 127);   trimChanged = true;
+        int nextVal = constrain(aileronTrim - 2, -126, 126);
+        if (nextVal != aileronTrim) { aileronTrim = nextVal; trimChanged = true; isAxisTrim = true; activeAxisVal = aileronTrim; }
       }
 
       if (trimChanged) {
-        beep(30);
+        if (isAxisTrim) {
+          if (activeAxisVal == 0) {
+            // Tepat di titik netral (0): nada rendah tegas + jeda penahan 400ms agar tidak kebablasan
+            beepTone(90, FREK_TRIM_NETRAL, false);
+            trimHoldDelay = 400;
+          } else {
+            // Semakin jauh dari 0 (kiri atau kanan), nada semakin tinggi secara simetris
+            int trimFreq = map(abs(activeAxisVal), 2, 126, FREK_TRIM_MIN, FREK_TRIM_MAX);
+            beepTone(30, trimFreq, false);
+            trimHoldDelay = 150;
+          }
+        } else {
+          // Khusus Throttle Trim: tik standar 2500Hz
+          beepTone(30, FREKUENSI_BUZZER, false);
+          trimHoldDelay = 150;
+        }
         lastTrimProcess = currentMillis;
       }
     }
@@ -645,6 +772,7 @@ void loop() {
     if (txBatLevel == 0 && !buzzerActive) {
       unsigned long critTime = currentMillis % 1000;
       if ((critTime < 100) || (critTime > 200 && critTime < 300)) {
+        activeBeepFreq = FREKUENSI_BUZZER;
         nyalakanBuzzer(true);
         alarmBatreNyangkut = true;
       } else {
