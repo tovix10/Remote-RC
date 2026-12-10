@@ -2,37 +2,43 @@
  * ============================================================================
  * FIRMWARE RECEIVER (RX) - RC UNIVERSAL HYBRID (PESAWAT & MOBIL RC PROPO)
  * ============================================================================
+ * Mesin Radio    : Driver Register Langsung NRF24L01 + Software SPI
+ * Frekuensi      : SWEETSPOT ANTI-WIFI (Bind Ch 98 / 2498MHz | FHSS 4-Ch: 84-99)
+ * Standar TX     : Universal (V930 & MC6C -> Kanan/Atas = +, Kiri/Bawah = -)
+ *
  * KEMAMPUAN & FLEKSIBILITAS FIRMWARE:
  * 1. Multi-Kendaraan (1 Firmware untuk Semua):
  *    - Mode 1 (Pesawat Normal)      : Motor + Servo Elevator & Aileron
  *    - Mode 2 (Pesawat Diferensial) : Belok pakai beda kecepatan 2 motor (Expo + Anti-Stall)
- *    - Mode 3 (Pesawat V-Tail/Delta): Mixer Elevon otomatis
- *    - Mode 4 (Mobil / Perahu RC)   : Setir EPA, ESC Maju-Mundur, AUX1, AUX2, Lampu Rem D8
+ *    - Mode 3 (Pesawat V-Tail/Delta): Mixer Elevon otomatis (aktif juga saat gas 0 / gliding)
+ *    - Mode 4 (Mobil / Perahu RC)   : Setir EPA, ESC Maju-Mundur, AUX1, AUX2, Lampu Belakang/Rem
  *
  * 2. Kompatibel Berbagai Hardware (Cukup Ubah Panel Konfigurasi di Bagian 0):
+ *    - Saklar reverse lengkap untuk semua servo, ESC, sumbu kendali, dan diferensial motor.
  *    - Mendukung ESC Brushless maupun MOSFET PWM (Mode Pesawat).
  *    - Saklar Profil ESC Mobil (MODE_ESC_SG90):
  *        * 1 = Profil ESC Modif SG90 (Kurva Expo Integer + Auto-Detach Anti Getar)
  *        * 0 = Profil ESC Brushed Asli 10A/20A/30A (Linier 1000-2000us)
  *    - Mendukung Pro Mini 3.3V maupun 5V (Kalibrasi sensor baterai cukup ubah 1 angka).
- *    - Saklar Debug Master: Ubah AKTIFKAN_SERIAL ke 0 untuk mematikan total semua Serial
- *      (nol beban RAM/Flash & nol interupsi UART saat terbang/jalan permanen).
+ *    - Mendukung Buzzer Aktif (DC) maupun Pasif (tone) untuk Alarm Low Batt & Finder.
  *
  * 3. Keamanan & Radio:
- *    - FHSS 4-Channel (Anti-Interferensi) + Auto-Binding EEPROM + Watchdog Timer 250ms.
+ *    - FHSS 4-Channel Bebas Wi-Fi (Ch 84-99) + Auto-Binding Ch 98 + Watchdog 250ms.
+ *    - Anti-Duplikat Jarak Jauh (4-bit rolling counter pada bit 4-7 auxFlag, tetap 7 byte).
+ *    - Auto-Recovery Register NRF24 tiap 250ms (Tahan riak tegangan/brownout dinamo).
  *    - Failsafe Dinamis: 500ms (Pesawat Mode 1-3) & 1000ms (Mobil RC Mode 4).
- *    - Telemetri Baterai 1S & Lost Model Finder (khusus Mode 1-3 Pesawat).
+ *    - Telemetri Baterai 1S + Alarm Low Batt Lokal di Pesawat + Lost Model Finder.
  *
  * ============================================================================
- * PANDUAN INSTALASI HARDWARE & PEMETAAN PIN (ARDUINO PRO MINI)
+ * PANDUAN INSTALASI HARDWARE & PEMETAAN PIN (TIDAK ADA PERUBAHAN KABEL)
  * ============================================================================
- * 1. MODUL RADIO NRF24L01 (SPI 2 MHz):
- *    - VCC  -> 3.3V STABIL (LDO Terpisah! Pasang Elko 10-100uF + Keramik 104 di kaki VCC-GND)
+ * 1. MODUL RADIO NRF24L01 (Software SPI di Port B):
+ *    - VCC  -> 3.3V STABIL (LDO Terpisah! Pasang Elko 10-100uF + Keramik 104 di VCC-GND)
  *    - GND  -> GND Arduino
  *    - CE   -> Pin D9   | CSN -> Pin D10 | MOSI -> Pin D11 | MISO -> Pin D12 | SCK -> Pin D13
  *
  * 2. PIN SISTEM, INDIKATOR & SENSOR:
- *    - Pin D2 (BIND)   -> Jumper ke GND saat dinyalakan untuk Reset & Mode Binding
+ *    - Pin D2 (BIND)   -> Jumper ke GND saat dinyalakan untuk Reset & Mode Binding (Ch 98)
  *    - Pin D3 (LED)    -> LED Status Heartbeat (+ Resistor 220-330 Ohm ke GND)
  *    - Pin A0 (VBATT)  -> Sensor Baterai 1S via Pembagi Tegangan 10k / 10k
  *
@@ -41,98 +47,274 @@
  *    - Pin D7 (PIN_SERVO_4) : Mode 1-3: Aileron  / V-Tail 2 | Mode 4: ESC Maju-Mundur
  *    - Pin D5 (PIN_MOTOR_1) : Mode 1-3: Motor Kiri / Utama  | Mode 4: AUX1 (Lampu Depan & Dim)
  *    - Pin D6 (PIN_MOTOR_2) : Mode 1-3: Motor Kanan         | Mode 4: AUX2 (Musik / Klakson)
- *    - Pin D8 (PIN_BUZZER)  : Mode 1-3: Buzzer Finder       | Mode 4: Lampu Belakang & Rem (+R 220-330 Ohm)
+ *    - Pin D8 (PIN_BUZZER)  : Mode 1-3: Buzzer LowBatt/Find | Mode 4: Lampu Belakang & Rem
  * ============================================================================
  */
 
 #include <Arduino.h>
-#include <SPI.h>       // Komunikasi SPI berkecepatan tinggi untuk NRF24L01
-#include <RF24.h>      // Library pengendali modul radio NRF24L01
 #include <Servo.h>     // Pembangkit sinyal PWM presisi (1000-2000us) untuk Servo & ESC
 #include <EEPROM.h>    // Penyimpanan permanen data Binding
-#include <avr/wdt.h>   // Watchdog Timer (Otomatis restart jika sistem/NRF macet)
+#include <avr/wdt.h>   // Watchdog Timer (Otomatis restart jika sistem macet total)
 
 // ============================================================================
 // 0. PANEL KONFIGURASI MASTER (CUKUP UBAH DI SINI SEBELUM UPLOAD)
 // ============================================================================
 
-// --- A. Saklar Debugging Serial ---
-// AKTIFKAN_SERIAL  : 1 = Nyalakan Serial Monitor (tuning di meja), 0 = Mati total (WAJIB 0 saat final!)
-// CEK_REGISTER_NRF : 1 = Muat printf.h & printDetails() (butuh Flash ekstra ~4KB), 0 = Hemat Flash
-#define AKTIFKAN_SERIAL    0
-#define CEK_REGISTER_NRF   0
+// --- A. Saklar Debugging Serial (1 = Nyala 115200 bps, 0 = Mati total saat final) ---
+#define AKTIFKAN_SERIAL        0     // Ubah ke 0 saat uji final
+#define AKTIFKAN_TELEMETRI     1     // 1 = Kirim telemetri saat diminta TX, 0 = Murni 1 arah
+#define ALARM_BATT_MOBIL       true  // true = D8 kedip cepat saat batre mobil lemah (matikan jika A0 tidak terpasang)
 
-// --- B. Kalibrasi Sensor Tegangan Baterai 1S (Pembagi 10k / 10k di Pin A0) ---
-// 6600 untuk Pro Mini 3.3V | 10000 untuk Pro Mini 5.0V
-#define BATT_MAX_MV        10000
-#define LOW_BATT_1S_MV     3500  // Batas alarm baterai lemah (3500 mV = 3.5V)
+// --- B. Kalibrasi Sensor Tegangan Baterai 1S & Buzzer Pesawat ---
+// 6600 untuk Pro Mini 3.3V (Pesawat) | 10000 untuk Pro Mini 5.0V (Mobil)
+#define BATT_MAX_MV          10000
+#define LOW_BATT_1S_MV       3520  // Batas alarm baterai lemah (3550 mV = 3.55V)
+#define BUZZER_RX_PASIF      false // false = Buzzer Aktif (DC), true = Buzzer Pasif (tone)
 
-// --- C. Setelan AUX & Lampu Belakang/Rem (Khusus Mode 4: Mobil / Perahu RC) ---
-#define AUX2_MODE_PULSA    true  // true = Pulsa sesaat (IC Musik/Klakson), false = Saklar ON/OFF
-#define AUX2_AKTIF_LOW     true  // true = Aktif saat LOW (GND), false = Aktif saat HIGH (VCC)
-#define AUX2_DURASI_MS     100   // Lama tekan tombol virtual AUX2 (milidetik)
-#define AUX1_KEDIP_MS      120   // Kecepatan kedip lampu dim AUX1 (milidetik)
-#define REM_DURASI_MS      1000  // Lama lampu rem (D8) menyala terang sesaat setelah berhenti (ms)
-#define LAMPU_KOTA_REDUP   20    // Kecerahan lampu belakang redup (10 - 30% agar kontras rem jelas)
+// --- C. Setelan Arah Servo & Motor Pesawat (Khusus Mode 1, 2, dan 3) ---
+#define ELEV_REVERSE         false // Mode 1 & 3: Balik arah naik/turun Elevator (Pitch)
+#define AIL_REVERSE          false // Mode 1 & 3: Balik arah miring kiri/kanan Aileron (Roll)
+#define DIFF_REVERSE         true // Mode 2    : Balik arah belok Diferensial 2 Motor (D5/D6)
+#define SERVO3_REVERSE       false // Fisik D4  : Balik putaran Servo 3 (berguna utk Elevon/V-Tail)
+#define SERVO4_REVERSE       false // Fisik D7  : Balik putaran Servo 4 (berguna utk Elevon/V-Tail)
 
-// --- D. Setelan Setir Mobil RC (Endpoint Adjustment / EPA Mikrodetik) ---
-#define STEER_CENTER_US    1500  // Titik lurus roda depan (Sub-trim: 1400 - 1600)
-#define STEER_MIN_US       1295  // Batas mentok belok KIRI
-#define STEER_MAX_US       1705  // Batas mentok belok KANAN
-#define STEER_REVERSE      false // Ubah ke true jika arah belok kiri/kanan terbalik
+// --- D. Setelan AUX & Lampu Belakang/Rem (Khusus Mode 4: Mobil / Perahu RC) ---
+#define AUX2_MODE_PULSA        true
+#define AUX2_AKTIF_LOW         true
+#define AUX2_DURASI_MS         100
+#define AUX2_COOLDOWN_MS       250   // Jeda pengaman anti-pemicu ganda saat stik digeser
+#define AUX1_KEDIP_MS          120
+#define AUX1_HOLD_DIM_MS       350   // Tahan Rudder Kanan >= 350ms -> Dim, sentak < 350ms -> Toggle
+#define REM_DURASI_MS          1000
+#define LAMPU_BELAKANG_REDUP   20
+#define REV_BREATHE_PERIOD_MS  1400  // Periode napas halus redup-nyala LED D8 saat Gigi Mundur (R)
 
-// --- E. Profil ESC Maju-Mundur Mobil RC (Cukup Ubah 1 Angka di MODE_ESC_SG90) ---
+#define GEAR_SHIFT_THRESH      95    // Ambang Elevator (> +95 Maju, < -95 Mundur / Rem Darurat)
+#define THR_MOBIL_DEADZONE     15    // Batas gas dianggap 0 / diam (< 15 dari 0..255)
+
+// --- E. Setelan Setir Mobil RC (Endpoint Adjustment / EPA Mikrodetik) ---
+#define STEER_CENTER_US      1500  // Titik lurus roda depan (Sub-trim: 1400 - 1600)
+#define STEER_MIN_US         1295  // Batas mentok belok KIRI
+#define STEER_MAX_US         1705  // Batas mentok belok KANAN
+#define STEER_REVERSE        true // Ubah ke true jika arah belok kiri/kanan mobil terbalik
+
+// --- F. Profil ESC Maju-Mundur Mobil RC (Cukup Ubah 1 Angka di MODE_ESC_SG90) ---
 // 1 = ESC Modif Bekas Servo SG90     -> Aktifkan Kurva Expo & Auto-Detach
 // 0 = ESC Brushed Asli (10A/20A/30A) -> Sinyal linier standar 1000-2000us, tanpa Detach
-#define MODE_ESC_SG90      1
-#define ESC_DEADZONE       10    // Zona mati tengah stik (-10 s/d +10) agar tidak merayap sendiri
-#define ESC_REVERSE        false // Ubah ke true jika arah maju/mundur terbalik
+#define MODE_ESC_SG90        1
+#define ESC_DEADZONE         10    // Zona mati tengah stik (-10 s/d +10) agar tidak merayap sendiri
+#define ESC_REVERSE          false // Ubah ke true jika arah maju/mundur mobil terbalik
 
 #if MODE_ESC_SG90 == 1
-  // Profil Khusus ESC Modif SG90 (Resistor 2.2k)
-  #define ESC_AUTO_DETACH  true
-  #define ESC_EXPO_PERSEN  70    // 0 = Linier, 40-85 = Tarikan awal halus, gas atas tetap ngebut (Maks 100)
-  #define ESC_CENTER_US    1490  // Titik netral / diam dinamo
-  #define ESC_MIN_US       1380  // Batas mundur penuh (-110 us dari center)
-  #define ESC_MAX_US       1600  // Batas maju penuh   (+110 us dari center)
+  // Profil Khusus ESC Modif SG90 (Sweetspot)
+  #define ESC_AUTO_DETACH    true
+  #define ESC_EXPO_PERSEN    60    // 0 = Linier, 40-85 = Tarikan awal halus, gas atas tetap ngebut
+  #define ESC_CENTER_US      1490  // Titik netral / diam dinamo
+  #define ESC_MIN_US         1380  // Batas mundur penuh (-110 us dari center)
+  #define ESC_MAX_US         1600  // Batas maju penuh   (+110 us dari center)
 #else
   // Profil Standar ESC Brushed Pabrikan
-  #define ESC_AUTO_DETACH  false
-  #define ESC_EXPO_PERSEN  0     // Murni linier (kode Expo tidak ikut di-compile)
-  #define ESC_CENTER_US    1500
-  #define ESC_MIN_US       1000
-  #define ESC_MAX_US       2000
+  #define ESC_AUTO_DETACH    false
+  #define ESC_EXPO_PERSEN    0     // Murni linier (kode Expo tidak ikut di-compile)
+  #define ESC_CENTER_US      1500
+  #define ESC_MIN_US         1000
+  #define ESC_MAX_US         2000
 #endif
 
 // --- Pengaman Otomatis Mode Final (Jangan Diubah) ---
-#if AKTIFKAN_SERIAL == 1
-  #if CEK_REGISTER_NRF == 1
-    #include <printf.h>
-  #endif
-#else
-  // Menghapus total semua perintah Serial dari kompilasi (0 byte RAM/Flash & 0 interupsi)
+#if AKTIFKAN_SERIAL == 0
   #define Serial if(false)Serial
 #endif
 
 // ============================================================================
-// 1. KONFIGURASI PIN HARDWARE (ARDUINO PRO MINI)
+// 1. KONFIGURASI PIN HARDWARE (ARDUINO PRO MINI - TANPA UBAH KABEL)
 // ============================================================================
 #define PIN_BIND       2  // Jumper ke GND saat booting untuk masuk Mode Binding
 #define PIN_LED        3  // Indikator Status RX (Heartbeat LED)
 #define PIN_SERVO_3    4  // Mode 1-3: Servo Elevator   | Mode 4: Servo Setir Kemudi
-#define PIN_MOTOR_1    5  // [PWM] Mode 1-3: Motor Kiri | Mode 4: AUX1 (Lampu Depan/Dim)
+#define PIN_MOTOR_1    5  // [PWM] Mode 1-3: Motor Kiri | Mode 4: AUX1 (Lampu Depan & Dim)
 #define PIN_MOTOR_2    6  // [PWM] Mode 1-3: Motor Kanan| Mode 4: AUX2 (Musik/Pulsa)
 #define PIN_SERVO_4    7  // Mode 1-3: Servo Aileron    | Mode 4: ESC Maju-Mundur
-#define PIN_BUZZER     8  // Mode 1-3: Buzzer Finder    | Mode 4: Lampu Belakang & Rem
-#define PIN_RADIO_CE   9  // NRF24L01 Chip Enable
-#define PIN_RADIO_CSN  10 // NRF24L01 Chip Select Not
+#define PIN_BUZZER     8  // Mode 1-3: Buzzer Alarm/Find| Mode 4: Lampu Belakang (Redup) & Rem
+
+// Pin Software SPI NRF24L01 (Port B: PB1 s/d PB5 -> instruksi SBI/CBI atomik, aman dari D8/PB0)
+#define PIN_RADIO_CE   9  // PB1 - NRF24L01 Chip Enable
+#define PIN_RADIO_CSN  10 // PB2 - NRF24L01 Chip Select Not
+#define PIN_RADIO_MOSI 11 // PB3 - Software SPI MOSI
+#define PIN_RADIO_MISO 12 // PB4 - Software SPI MISO
+#define PIN_RADIO_SCK  13 // PB5 - Software SPI SCK
 #define PIN_VBATT      A0 // Sensor Tegangan Baterai 1S (Voltage Divider 10k/10k)
 
-const byte BIND_ADDR[6] = "BIND0"; // Alamat darurat statis khusus proses Binding
-const uint8_t BIND_CH   = 10;      // Channel darurat khusus proses Binding
+#define CE_on    (PORTB |= _BV(1))   // D9  HIGH
+#define CE_off   (PORTB &= ~_BV(1))  // D9  LOW
+#define CS_on    (PORTB |= _BV(2))   // D10 HIGH
+#define CS_off   (PORTB &= ~_BV(2))  // D10 LOW
+#define MOSI_on  (PORTB |= _BV(3))   // D11 HIGH
+#define MOSI_off (PORTB &= ~_BV(3))  // D11 LOW
+#define MISO_on  (PINB  &  _BV(4))   // Baca D12
+#define SCK_on   (PORTB |= _BV(5))   // D13 HIGH
+#define SCK_off  (PORTB &= ~_BV(5))  // D13 LOW
+
+const uint8_t BIND_ADDR[5] = {'B', 'I', 'N', 'D', '0'}; // Alamat darurat statis Binding
+const uint8_t BIND_CH      = 98;                        // Channel Binding Sweetspot (2498 MHz)
 
 // ============================================================================
-// 2. STRUKTUR DATA RADIO (WAJIB 100% IDENTIK DENGAN FIRMWARE TX)
+// 2. DRIVER REGISTER LANGSUNG NRF24L01 + SOFTWARE SPI (MODE RX)
+// ============================================================================
+#define R_REGISTER         0x00
+#define W_REGISTER         0x20
+#define ACTIVATE           0x50
+#define NRF24L01_12_RX_PW_P1    0x12
+// #define R_RX_PL_WID        0x60
+#define R_RX_PAYLOAD       0x61
+// #define W_ACK_PAYLOAD      0xA8
+#define FLUSH_TX           0xE1
+#define FLUSH_RX           0xE2
+#define NRF_NOP            0xFF
+
+#define NRF24L01_00_CONFIG      0x00
+#define NRF24L01_01_EN_AA       0x01
+#define NRF24L01_02_EN_RXADDR   0x02
+#define NRF24L01_03_SETUP_AW    0x03
+#define NRF24L01_04_SETUP_RETR  0x04
+#define NRF24L01_05_RF_CH       0x05
+#define NRF24L01_06_RF_SETUP    0x06
+#define NRF24L01_07_STATUS      0x07
+#define NRF24L01_0B_RX_ADDR_P1  0x0B
+#define NRF24L01_1C_DYNPD       0x1C
+#define NRF24L01_1D_FEATURE     0x1D
+
+#define NRF24L01_00_EN_CRC      3
+
+enum NRF_Bitrate {
+  NRF24L01_BR_1M   = 0,
+  NRF24L01_BR_2M   = 1,
+  NRF24L01_BR_250K = 2
+};
+
+enum TX_Power {
+  TX_POWER_5mW  = 0, // -18 dBm
+  TX_POWER_20mW = 1, // -12 dBm
+  TX_POWER_40mW = 2, //  -6 dBm
+  TX_POWER_80mW = 3  //   0 dBm (Balas Auto-ACK & Telemetri maksimal)
+};
+
+#define RF_POWER TX_POWER_80mW
+
+static uint8_t rf_setup = 0x0F;
+
+// Transfer 1 byte Software SPI Mode 0 (~350-400 kHz, kebal kabel, noise dinamo & klon)
+static uint8_t spi_write(uint8_t command) {
+  uint8_t result = 0;
+  SCK_off;
+  for (uint8_t n = 0; n < 8; n++) {
+    if (command & 0x80) MOSI_on;
+    else MOSI_off;
+    command <<= 1;
+    delayMicroseconds(1);
+    SCK_on;
+    result <<= 1;
+    if (MISO_on) result |= 0x01;
+    delayMicroseconds(1);
+    SCK_off;
+  }
+  MOSI_off;
+  return result;
+}
+
+static uint8_t spi_read() {
+  return spi_write(NRF_NOP);
+}
+
+static uint8_t NRF24L01_Strobe(uint8_t state) {
+  CS_off;
+  uint8_t result = spi_write(state);
+  CS_on;
+  return result;
+}
+
+static uint8_t NRF24L01_WriteReg(uint8_t address, uint8_t data) {
+  CS_off;
+  spi_write(address | W_REGISTER);
+  spi_write(data);
+  CS_on;
+  return 1;
+}
+
+static void NRF24L01_WriteRegisterMulti(uint8_t address, const uint8_t data[], uint8_t len) {
+  delayMicroseconds(5);
+  CS_off;
+  spi_write(address | W_REGISTER);
+  for (uint8_t i = 0; i < len; i++) spi_write(data[i]);
+  CS_on;
+  delayMicroseconds(5);
+}
+
+static uint8_t NRF24L01_ReadReg(uint8_t reg) {
+  CS_off;
+  spi_write(reg);
+  uint8_t data = spi_read();
+  CS_on;
+  return data;
+}
+
+static uint8_t NRF24L01_FlushTx() {
+  return NRF24L01_Strobe(FLUSH_TX);
+}
+
+static uint8_t NRF24L01_FlushRx() {
+  return NRF24L01_Strobe(FLUSH_RX);
+}
+
+static uint8_t NRF24L01_Activate(uint8_t code) {
+  CS_off;
+  spi_write(ACTIVATE);
+  spi_write(code);
+  CS_on;
+  return 1;
+}
+
+/* static uint8_t NRF24L01_ReadPayloadWidth() {
+  CS_off;
+  spi_write(R_RX_PL_WID);
+  uint8_t width = spi_read();
+  CS_on;
+  return width;
+} */
+
+static void NRF24L01_ReadPayload(uint8_t *data, uint8_t length) {
+  CS_off;
+  spi_write(R_RX_PAYLOAD);
+  for (uint8_t i = 0; i < length; i++) data[i] = spi_read();
+  CS_on;
+}
+
+static void NRF24L01_Initialize() {
+  rf_setup = 0x0F;
+}
+
+static uint8_t NRF24L01_Reset() {
+  NRF24L01_FlushTx();
+  NRF24L01_FlushRx();
+  uint8_t status1 = NRF24L01_Strobe(NRF_NOP);
+  uint8_t status2 = NRF24L01_ReadReg(NRF24L01_07_STATUS);
+  NRF24L01_WriteReg(NRF24L01_00_CONFIG, _BV(NRF24L01_00_EN_CRC)); // PowerDown aman
+  CE_off;
+  return (status1 == status2 && (status1 & 0x0F) == 0x0E);
+}
+
+static uint8_t NRF24L01_SetPower(TX_Power power) {
+  rf_setup = (rf_setup & 0xF9) | ((power & 0x03) << 1);
+  return NRF24L01_WriteReg(NRF24L01_06_RF_SETUP, rf_setup);
+}
+
+static uint8_t NRF24L01_SetBitrate(uint8_t bitrate) {
+  rf_setup = (rf_setup & 0xD7) | ((bitrate & 0x02) << 4) | ((bitrate & 0x01) << 3);
+  return NRF24L01_WriteReg(NRF24L01_06_RF_SETUP, rf_setup);
+}
+
+// ============================================================================
+// 3. STRUKTUR DATA RADIO (7 BYTE - WAJIB IDENTIK DENGAN TX V930 & MC6C)
 // ============================================================================
 struct BindPayload {
   byte pipeAddr[5];  // Alamat rahasia 5 byte dari TX
@@ -142,11 +324,11 @@ struct BindPayload {
 
 struct ControlData {
   uint8_t throttle;  // 0 sampai 255
-  int8_t  rudder;    // -127 sampai +127
-  int8_t  elevator;  // -127 sampai +127
-  int8_t  aileron;   // -127 sampai +127
+  int8_t  rudder;    // -127 (Kiri) sampai +127 (Kanan)
+  int8_t  elevator;  // -127 (Bawah) sampai +127 (Atas)
+  int8_t  aileron;   // -127 (Kiri) sampai +127 (Kanan)
   uint8_t isArmed;   // 0 = Disarmed (Motor Terkunci), 1 = Armed (Siap Jalan/Terbang)
-  uint8_t auxFlag;   // 1 = Normal, 2 = Diferensial, 3 = V-Tail, 4 = Mobil RC Propo
+  uint8_t auxFlag;   // Bit 0-3: Mode (1-4) | Bit 4-7: 4-bit counter anti-duplikat dari TX
   uint8_t motorType; // Mode Pesawat: 0 = ESC Brushless, 1 = MOSFET PWM
 };
 ControlData rxData;
@@ -158,11 +340,109 @@ struct TelemetryData {
 TelemetryData txTelem;
 
 // ============================================================================
-// 3. OBJEK & VARIABEL GLOBAL
+// 4. KONFIGURASI REGISTER RX, BACA PAKET, TELEMETRI ACK & DIAGNOSTIK
 // ============================================================================
-RF24 radio(PIN_RADIO_CE, PIN_RADIO_CSN, 2000000); // SPI 2 MHz agar stabil & tahan noise
-Servo servo3; // Pin D4 (Elevator / Setir Mobil)
-Servo servo4; // Pin D7 (Aileron / ESC Maju-Mundur Mobil)
+// --- Ganti di Bagian 4 (Manual TX-RX Switching: EN_AA = 0x00, Static Payload 7B & 2B) ---
+static void customConfigureRX(const uint8_t* addr5, uint8_t channel) {
+  CE_off;
+  NRF24L01_WriteReg(NRF24L01_00_CONFIG, 0x0F);     // PWR_UP | CRC 16-bit | PRIM_RX=1 (Mode RX)
+  NRF24L01_WriteReg(NRF24L01_01_EN_AA, 0x00);      // Matikan Auto-ACK (bebas bug ESB klon)
+  NRF24L01_WriteReg(NRF24L01_02_EN_RXADDR, 0x02);  // Hanya Pipe 1 aktif saat dengar paket kendali
+  NRF24L01_WriteReg(NRF24L01_03_SETUP_AW, 0x03);   // Alamat 5 byte
+  NRF24L01_WriteReg(NRF24L01_04_SETUP_RETR, 0x00); // Tanpa retry hardware
+  NRF24L01_WriteReg(NRF24L01_05_RF_CH, channel);
+  NRF24L01_SetBitrate(NRF24L01_BR_1M);
+  NRF24L01_SetPower(RF_POWER);
+  NRF24L01_WriteReg(NRF24L01_07_STATUS, 0x70);
+  NRF24L01_WriteReg(NRF24L01_1D_FEATURE, 0x00);   // Static payload penuh
+  NRF24L01_WriteReg(NRF24L01_1C_DYNPD, 0x00);
+
+  NRF24L01_WriteRegisterMulti(NRF24L01_0B_RX_ADDR_P1, addr5, 5);
+  NRF24L01_WriteReg(NRF24L01_12_RX_PW_P1, sizeof(ControlData)); // Static 7 byte
+
+  NRF24L01_FlushTx();
+  NRF24L01_FlushRx();
+  delay(2);
+  CE_on;
+}
+
+static bool customRadioAvailable() {
+  uint8_t status = NRF24L01_Strobe(NRF_NOP);
+  if (status == 0x00 || status == 0xFF) return false;
+  uint8_t fifoStatus = NRF24L01_ReadReg(0x17); // FIFO_STATUS: bit 0 == 0 berarti RX FIFO ada isi
+  return ((fifoStatus & 0x01) == 0);
+}
+
+static bool customRadioRead(uint8_t* buf, uint8_t expectedLen) {
+  NRF24L01_ReadPayload(buf, expectedLen);
+  NRF24L01_WriteReg(NRF24L01_07_STATUS, 0x70);
+  return true;
+}
+
+// Kirim paket telemetri 2 byte satu arah ke alamat balik (byte 0 dibalik ^ 0x55)
+static void customSendTelemetryOnce(const uint8_t* addr5, uint8_t channel, const TelemetryData* telem) {
+  uint8_t revAddr[5];
+  memcpy(revAddr, addr5, 5);
+  revAddr[0] ^= 0x55;
+
+  CE_off;
+  NRF24L01_WriteReg(NRF24L01_05_RF_CH, channel);
+  NRF24L01_WriteRegisterMulti(0x10 /* TX_ADDR */, revAddr, 5);
+  NRF24L01_WriteReg(NRF24L01_07_STATUS, 0x70);
+  NRF24L01_FlushTx();
+
+  // Pindah ke mode TX (PRIM_RX=0, PWR_UP=1, EN_CRC | CRCO)
+  NRF24L01_WriteReg(NRF24L01_00_CONFIG, 0x0E);
+  delayMicroseconds(140);
+
+  CS_off;
+  spi_write(0xA0 /* W_TX_PAYLOAD */);
+  for (uint8_t i = 0; i < sizeof(TelemetryData); i++) spi_write(((const uint8_t*)telem)[i]);
+  CS_on;
+
+  CE_on;
+  unsigned long t0 = micros();
+  while (micros() - t0 < 1000UL) {
+    uint8_t st = NRF24L01_ReadReg(NRF24L01_07_STATUS);
+    if (st & 0x30) break; // TX_DS atau MAX_RT
+  }
+  CE_off;
+  NRF24L01_FlushTx();
+
+  // Wajib kembalikan segera ke mode RX Pipe 1
+  NRF24L01_WriteReg(NRF24L01_00_CONFIG, 0x0F);
+  NRF24L01_WriteReg(NRF24L01_07_STATUS, 0x70);
+  delayMicroseconds(140);
+  CE_on;
+}
+
+static bool cekRegisterNRF24(const char* label) {
+  uint8_t regConfig = NRF24L01_ReadReg(NRF24L01_00_CONFIG);
+  uint8_t regStatus = NRF24L01_ReadReg(NRF24L01_07_STATUS);
+
+  #if AKTIFKAN_SERIAL == 1
+    Serial.println(F("========================================"));
+    Serial.print(F("[NRF CHECK] ")); Serial.println(label);
+    Serial.print(F("  CONFIG   : 0x")); Serial.println(regConfig, HEX);
+    Serial.print(F("  EN_RXADDR: 0x")); Serial.println(NRF24L01_ReadReg(NRF24L01_02_EN_RXADDR), HEX);
+    Serial.print(F("  RF_CH    : "));   Serial.println(NRF24L01_ReadReg(NRF24L01_05_RF_CH));
+    Serial.print(F("  RF_SETUP : 0x")); Serial.println(NRF24L01_ReadReg(NRF24L01_06_RF_SETUP), HEX);
+    Serial.print(F("  STATUS   : 0x")); Serial.println(regStatus, HEX);
+    Serial.print(F("  DYNPD    : 0x")); Serial.println(NRF24L01_ReadReg(NRF24L01_1C_DYNPD), HEX);
+    Serial.print(F("  FEATURE  : 0x")); Serial.println(NRF24L01_ReadReg(NRF24L01_1D_FEATURE), HEX);
+    Serial.println(F("========================================"));
+  #else
+    (void)label;
+  #endif
+
+  return !(regStatus == 0x00 || regStatus == 0xFF || regConfig == 0xFF);
+}
+
+// ============================================================================
+// 5. OBJEK & VARIABEL GLOBAL SISTEM
+// ============================================================================
+Servo servo3; // Pin D4 (Elevator / V-Tail 1 / Setir Mobil)
+Servo servo4; // Pin D7 (Aileron  / V-Tail 2 / ESC Maju-Mundur Mobil)
 Servo esc1;   // Pin D5 (ESC Brushless 1 di Mode Pesawat)
 Servo esc2;   // Pin D6 (ESC Brushless 2 di Mode Pesawat)
 
@@ -171,7 +451,7 @@ uint8_t myChannel;              // Bibit channel permanen dari EEPROM
 bool isBound = false;           // Status apakah RX sudah memiliki pasangan TX
 unsigned long lastRecvTime = 0; // Waktu terakhir paket valid diterima
 
-// --- Sistem Lompatan Frekuensi (FHSS 4-Channel) ---
+// --- Sistem Lompatan Frekuensi (FHSS 4-Channel Sweetspot Anti-Wi-Fi: Ch 84-99) ---
 const uint8_t FHSS_LEN = 4;
 uint8_t fhssChannels[FHSS_LEN];
 uint8_t hopIndex = 0;
@@ -179,24 +459,25 @@ unsigned long lastHopTime = 0;
 
 void generateFHSSChannels(uint8_t seed) {
   for (uint8_t i = 0; i < FHSS_LEN; i++) {
-    fhssChannels[i] = 20 + ((seed - 20 + (i * 23)) % 80); // Rentang aman Ch 20 s/d 99
+    fhssChannels[i] = 84 + ((seed + (i * 4)) % 16);
   }
   hopIndex = 0;
 }
 
 void hopToNextChannel(unsigned long currentMillis) {
   hopIndex = (hopIndex + 1) % FHSS_LEN;
-  radio.stopListening();
-  radio.setChannel(fhssChannels[hopIndex]);
-  radio.startListening();
+  CE_off;
+  NRF24L01_WriteReg(NRF24L01_05_RF_CH, fhssChannels[hopIndex]);
+  CE_on;
   lastHopTime = currentMillis;
 }
 
-// --- Status Keselamatan & Baterai ---
+// --- Status Keselamatan, Auto-Recovery & Baterai ---
 bool failsafeActive = true;
 bool escsAttached = false;
 int currentThrottle = 0;
 unsigned long lowBattTimer = 0;
+unsigned long lastHealthCheck = 0;
 
 // --- Status AUX & Lampu Rem (Khusus Mode 4 - Non-Blocking) ---
 bool aux1Nyala = false;
@@ -206,75 +487,115 @@ unsigned long waktuPulsaAux2 = 0;
 bool sedangPulsaAux2 = false;
 unsigned long waktuKedipAux1 = 0;
 bool statusKedipAux1 = false;
-bool escJalanSebelumnya = false;
-unsigned long waktuRemAktif = 0;
-bool remSedangNyala = false;
+
+bool escSebelumnyaJalan = false;
+bool sedangRem = false;
+unsigned long waktuMulaiRem = 0;
+
+// --- Tambah di Bagian 5 (Variabel Status Mode 4) ---
+bool gigiMundur = false;             // false = Maju (D), true = Mundur (R)
+bool remDarurat = false;             // Terkunci saat gas > 0 & Elevator ditarik < -95
+bool kunciAux2Rudder = false;        // Cegah pemicu berulang saat Rudder Kiri ditahan
+unsigned long waktuTerakhirAux2 = 0;
+bool aux1RTahanAktif = false;        // Status sedang menahan Rudder Kanan
+unsigned long waktuMulaiAux1R = 0;
+bool aux1DimAktif = false;           // Masuk mode Dim setelah ditahan >= AUX1_HOLD_DIM_MS
+
+void bunyikanBuzzerRX(bool nyala) {
+  #if BUZZER_RX_PASIF == true
+    if (nyala) tone(PIN_BUZZER, 2500);
+    else noTone(PIN_BUZZER);
+  #else
+    digitalWrite(PIN_BUZZER, nyala ? HIGH : LOW);
+  #endif
+}
 
 // ============================================================================
-// 4. FUNGSI BINDING (PROSES JABAT TANGAN PERTAMA KALI)
+// 6. FUNGSI BINDING (PROSES JABAT TANGAN PERTAMA KALI DI CH 98)
 // ============================================================================
 void enterBindingMode() {
-  Serial.println(F("[BIND] Masuk Mode Binding. Menunggu TX..."));
-  radio.setChannel(BIND_CH);
-  radio.openReadingPipe(1, BIND_ADDR);
-  radio.startListening();
+  Serial.println(F("[BIND] Masuk Mode Binding (Ch 98 / Anti-WiFi, Pipe1=BIND0). Menunggu TX..."));
+  customConfigureRX(BIND_ADDR, BIND_CH);
+  cekRegisterNRF24("Mode Binding RX (Ch 98)");
+
+  unsigned long lastBindHealth = millis();
 
   while (!isBound) {
-    if (radio.available()) {
-      Serial.println(F("[BIND] Paket diterima, memverifikasi checksum..."));
-      BindPayload bp;
-      radio.read(&bp, sizeof(BindPayload));
+    unsigned long now = millis();
 
-      uint8_t calcSum = bp.opChannel ^ bp.pipeAddr[0] ^ bp.pipeAddr[4];
-      if (bp.checkSum == calcSum) {
-        myChannel = bp.opChannel;
-        memcpy(myPipe, bp.pipeAddr, 5);
-
-        EEPROM.update(0, 0xBB);
-        EEPROM.update(1, myChannel);
-        for (int i = 0; i < 5; i++) EEPROM.update(2 + i, myPipe[i]);
-
-        isBound = true;
-        Serial.println(F("[BIND] Sukses! Data tersimpan di EEPROM."));
-        tone(PIN_BUZZER, 2000, 1000);
-        delay(1000);
+    // Auto-Recovery ringan saat mode binding (jaga-jaga jika suplai sempat drop)
+    if (now - lastBindHealth >= 500UL) {
+      lastBindHealth = now;
+      if (NRF24L01_ReadReg(NRF24L01_00_CONFIG) != 0x0F ||
+    NRF24L01_ReadReg(NRF24L01_05_RF_CH)  != BIND_CH || // atau fhssChannels[hopIndex] di loop()
+    NRF24L01_ReadReg(NRF24L01_12_RX_PW_P1) != sizeof(ControlData)) {
+        Serial.println(F("[BIND] Register NRF terganggu, mengonfigurasi ulang..."));
+        customConfigureRX(BIND_ADDR, BIND_CH);
       }
     }
-    digitalWrite(PIN_LED, millis() % 200 < 100);
+
+    if (customRadioAvailable()) {
+      BindPayload bp;
+      if (customRadioRead((uint8_t*)&bp, sizeof(BindPayload))) {
+        Serial.println(F("[BIND] Paket 7-byte diterima, memverifikasi checksum..."));
+        uint8_t calcSum = bp.opChannel ^ bp.pipeAddr[0] ^ bp.pipeAddr[4];
+        if (bp.checkSum == calcSum) {
+          myChannel = bp.opChannel;
+          memcpy(myPipe, bp.pipeAddr, 5);
+
+          EEPROM.update(0, 0xBB);
+          EEPROM.update(1, myChannel);
+          for (int i = 0; i < 5; i++) EEPROM.update(2 + i, myPipe[i]);
+
+          isBound = true;
+          Serial.println(F("[BIND] Sukses! Data tersimpan di EEPROM."));
+          bunyikanBuzzerRX(true);
+          delay(1000);
+          bunyikanBuzzerRX(false);
+        } else {
+          Serial.println(F("[BIND] Checksum tidak cocok, mengabaikan paket..."));
+        }
+      }
+    }
+    digitalWrite(PIN_LED, (now % 200) < 100);
   }
 }
 
 // ============================================================================
-// 5. FUNGSI UTAMA: SETUP (DIJALANKAN SEKALI SAAT RX DINYALAKAN)
+// 7. FUNGSI UTAMA: SETUP (DIJALANKAN SEKALI SAAT RX DINYALAKAN)
 // ============================================================================
 void setup() {
   Serial.begin(115200);
 
-  #if AKTIFKAN_SERIAL == 1 && CEK_REGISTER_NRF == 1
-    printf_begin();
-  #endif
-
   pinMode(PIN_LED, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);
-  digitalWrite(PIN_BUZZER, LOW);
   pinMode(PIN_MOTOR_1, OUTPUT);
   pinMode(PIN_MOTOR_2, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
 
-  // 1. Inisialisasi Hardware Radio NRF24L01
-  if (!radio.begin()) {
-    Serial.println(F("[FATAL] Radio NRF24 Rusak atau Kabel Lepas!"));
-    while (1);
+  // Inisialisasi Pin Software SPI NRF24L01 (D9-D13)
+  pinMode(PIN_RADIO_CE,   OUTPUT);
+  pinMode(PIN_RADIO_CSN,  OUTPUT);
+  pinMode(PIN_RADIO_MOSI, OUTPUT);
+  pinMode(PIN_RADIO_MISO, INPUT);
+  pinMode(PIN_RADIO_SCK,  OUTPUT);
+  CE_off;
+  CS_on;
+  MOSI_off;
+  SCK_off;
+
+  delay(50); // Tunggu modul NRF24 & LDO 3.3V stabil
+
+  // 1. Inisialisasi & Verifikasi Hardware Radio NRF24L01
+  bool nrfResetOk = NRF24L01_Reset();
+  NRF24L01_Initialize();
+  if (!nrfResetOk || !cekRegisterNRF24("Inisialisasi Awal RX")) {
+    Serial.println(F("[FATAL] Radio NRF24 Tidak Merespon SPI! Cek Kabel D9-D13 & Power 3.3V!"));
+    while (1) {
+      digitalWrite(PIN_LED, !digitalRead(PIN_LED));
+      delay(100);
+    }
   }
-  radio.setPALevel(RF24_PA_HIGH);
-  radio.setDataRate(RF24_1MBPS);
-  radio.enableDynamicPayloads();
-  radio.enableAckPayload();
-
-  #if AKTIFKAN_SERIAL == 1 && CEK_REGISTER_NRF == 1
-    Serial.println(F("\n=== CEK REGISTER NRF24L01 ==="));
-    radio.printDetails();
-    Serial.println(F("=============================\n"));
-  #endif
 
   // 2. Cek Memori Binding EEPROM & Tombol Reset Binding (Pin D2)
   pinMode(PIN_BIND, INPUT_PULLUP);
@@ -290,35 +611,35 @@ void setup() {
   // 3. Pembacaan Awal Tegangan Baterai 1S
   analogRead(PIN_VBATT);
   delay(5);
-  uint16_t initialMilliVolt = map(analogRead(PIN_VBATT), 0, 1023, 0, BATT_MAX_MV);
+  #if AKTIFKAN_SERIAL == 1
+    uint16_t initialMilliVolt = map(analogRead(PIN_VBATT), 0, 1023, 0, BATT_MAX_MV);
+    Serial.print(F("[BATT 1S] Tegangan Awal: "));
+    Serial.print(initialMilliVolt);
+    Serial.print(F(" mV | Batas Alarm: "));
+    Serial.print(LOW_BATT_1S_MV);
+    Serial.println(F(" mV"));
+  #endif
 
-  Serial.print(F("[BATT 1S] Tegangan Awal: "));
-  Serial.print(initialMilliVolt);
-  Serial.print(F(" mV | Batas Alarm: "));
-  Serial.print(LOW_BATT_1S_MV);
-  Serial.println(F(" mV"));
-
-  // 4. Racik & Aktifkan Saluran FHSS Pertama
+  // 4. Racik & Aktifkan Saluran FHSS Pertama (Sweetspot Anti-Wi-Fi: Ch 84-99)
   generateFHSSChannels(myChannel);
-  Serial.print(F("[FHSS] Daftar 4 Channel RX: "));
-  for (uint8_t i = 0; i < FHSS_LEN; i++) {
-    Serial.print(fhssChannels[i]);
-    Serial.print(F(" "));
-  }
-  Serial.println();
+  #if AKTIFKAN_SERIAL == 1
+    Serial.print(F("[FHSS] Daftar 4 Channel RX (84-99): "));
+    for (uint8_t i = 0; i < FHSS_LEN; i++) {
+      Serial.print(fhssChannels[i]);
+      Serial.print(F(" "));
+    }
+    Serial.println();
+  #endif
 
-  radio.stopListening();
-  delay(10);
   hopIndex = 0;
-  radio.setChannel(fhssChannels[hopIndex]);
-  radio.openReadingPipe(1, myPipe);
-  radio.closeReadingPipe(0); // Tutup Pipe 0 agar kebal noise alamat 0x0000000000
-  radio.startListening();
-  lastHopTime = millis();
+  customConfigureRX(myPipe, fhssChannels[hopIndex]);
+  cekRegisterNRF24("Operasional FHSS RX (84-99)");
 
   txTelem.batteryStatus = 0;
   txTelem.failsafeActive = 1;
-  radio.writeAckPayload(1, &txTelem, sizeof(TelemetryData));
+  // customWriteAckPayload((uint8_t*)&txTelem, sizeof(TelemetryData));
+  lastHopTime = millis();
+  lastHealthCheck = millis();
 
   // 5. Inisialisasi Aman Pin Servo & ESC Saat Booting
   servo3.writeMicroseconds(STEER_CENTER_US);
@@ -334,64 +655,95 @@ void setup() {
 
   // 6. Aktifkan Watchdog Timer 250ms
   wdt_enable(WDTO_250MS);
-  Serial.print(F("[SYSTEM] RX Siap | Profil ESC Mobil: "));
+  Serial.print(F("[SYSTEM] RX Siap (Anti-WiFi Ch 84-99 + Auto-Recovery) | ESC Mobil: "));
   Serial.println(MODE_ESC_SG90 ? F("SG90 + EXPO") : F("BRUSHED ASLI"));
 }
 
 // ============================================================================
-// 6. FUNGSI UTAMA: LOOP (EKSEKUSI REAL-TIME)
+// 8. FUNGSI UTAMA: LOOP (EKSEKUSI REAL-TIME)
 // ============================================================================
 void loop() {
   wdt_reset();
   unsigned long currentMillis = millis();
 
+  // --- A0. AUTO-RECOVERY REGISTER NRF24 (ANTI-BROWNOUT / RESET DIAM-DIAM) ---
+  if (currentMillis - lastHealthCheck >= 250UL) {
+    lastHealthCheck = currentMillis;
+    uint8_t regCfg = NRF24L01_ReadReg(NRF24L01_00_CONFIG);
+    uint8_t regCh  = NRF24L01_ReadReg(NRF24L01_05_RF_CH);
+    uint8_t regPw1 = NRF24L01_ReadReg(NRF24L01_12_RX_PW_P1);
+
+    if (regCfg != 0x0F || regCh != fhssChannels[hopIndex] || regPw1 != sizeof(ControlData)) {
+      Serial.println(F("[AUTO-RECOVERY] Register NRF tereset/glitch! Memulihkan tanpa reboot..."));
+      customConfigureRX(myPipe, fhssChannels[hopIndex]);
+    }
+  }
+
   // --- A. PENERIMAAN DATA DARI TX ---
-  if (radio.available()) {
-    radio.read(&rxData, sizeof(ControlData));
-    lastRecvTime = currentMillis;
+  if (customRadioAvailable()) {
+    if (customRadioRead((uint8_t*)&rxData, sizeof(ControlData))) {
+      // Ambil 4-bit counter (bit 4-7) sebelum dipotong agar hanya menyisakan Mode (bit 0-3)
+      uint8_t pktSeq = (rxData.auxFlag >> 4) & 0x0F;
+      rxData.auxFlag &= 0x0F;
+      lastRecvTime = currentMillis;
 
-    static int packetCount = 0;
-    static unsigned long lastCountTime = 0;
-    packetCount++;
+      // Pengaman Anti-Hang NRF24 (dan info paket/detik saat Serial Debug aktif)
+      static int packetCount = 0;
+      static unsigned long lastCountTime = 0;
+      packetCount++;
 
-    if (currentMillis - lastCountTime >= 1000) {
-      Serial.print(F("[FHSS INFO] Paket/detik: "));
-      Serial.print(packetCount);
-      Serial.print(F(" | Batt: "));
-      Serial.print(map(analogRead(PIN_VBATT), 0, 1023, 0, BATT_MAX_MV));
-      Serial.print(F(" mV | Mode: "));
-      Serial.println(rxData.auxFlag);
+      if (currentMillis - lastCountTime >= 1000) {
+        #if AKTIFKAN_SERIAL == 1
+          Serial.print(F("[FHSS INFO] Paket/detik: "));
+          Serial.print(packetCount);
+          Serial.print(F(" | Batt: "));
+          Serial.print(map(analogRead(PIN_VBATT), 0, 1023, 0, BATT_MAX_MV));
+          Serial.print(F(" mV | Mode: "));
+          Serial.print(rxData.auxFlag);
+          Serial.print(F(" | Ch: "));
+          Serial.println(fhssChannels[hopIndex]);
+        #endif
 
-      if (packetCount > 100) {
-        Serial.println(F("[FATAL] NRF HANG TERDETEKSI! Memaksa Watchdog Reset..."));
-        while (1);
+        if (packetCount > 100) {
+          Serial.println(F("[FATAL] NRF HANG TERDETEKSI! Memaksa Watchdog Reset..."));
+          while (1);
+        }
+        packetCount = 0;
+        lastCountTime = currentMillis;
       }
-      packetCount = 0;
-      lastCountTime = currentMillis;
+
+      if (failsafeActive) {
+        failsafeActive = false;
+        rxData.isArmed = 0;
+        bunyikanBuzzerRX(false);
+        Serial.println(F("[RADIO] Link Tersambung Kembali. Motor Terkunci Otomatis."));
+      }
+
+      uint16_t currentMilliVolt = map(analogRead(PIN_VBATT), 0, 1023, 0, BATT_MAX_MV);
+      if (currentMilliVolt <= LOW_BATT_1S_MV) {
+        if (lowBattTimer == 0) lowBattTimer = currentMillis;
+        if (currentMillis - lowBattTimer >= 2000) txTelem.batteryStatus = 1;
+      } else {
+        lowBattTimer = 0;
+        txTelem.batteryStatus = 0;
+      }
+
+      txTelem.failsafeActive = 0;
+
+      // Kirim telemetri 2 byte hanya pada slot pktSeq == 0 agar jendela dengar TX tertebak
+      #if AKTIFKAN_TELEMETRI == 1
+        if (pktSeq == 0) {
+          delayMicroseconds(450);
+          customSendTelemetryOnce(myPipe, fhssChannels[hopIndex], &txTelem);
+        }
+      #else
+        (void)pktSeq;
+      #endif
+
+      currentMillis = millis();
+      lastRecvTime  = currentMillis;
+      hopToNextChannel(currentMillis);
     }
-
-    if (failsafeActive) {
-      failsafeActive = false;
-      rxData.isArmed = 0;
-      noTone(PIN_BUZZER);
-      digitalWrite(PIN_BUZZER, LOW);
-      Serial.println(F("[RADIO] Link Tersambung Kembali. Motor Terkunci Otomatis."));
-    }
-
-    uint16_t currentMilliVolt = map(analogRead(PIN_VBATT), 0, 1023, 0, BATT_MAX_MV);
-    if (currentMilliVolt <= LOW_BATT_1S_MV) {
-      if (lowBattTimer == 0) lowBattTimer = currentMillis;
-      if (currentMillis - lowBattTimer >= 2000) txTelem.batteryStatus = 1;
-    } else {
-      lowBattTimer = 0;
-      txTelem.batteryStatus = 0;
-    }
-
-    txTelem.failsafeActive = 0;
-
-    hopToNextChannel(currentMillis);
-    radio.flush_tx();
-    radio.writeAckPayload(1, &txTelem, sizeof(TelemetryData));
   }
 
   // --- A2. PENJAGA SINKRONISASI & SWEEP RESCUE FHSS ---
@@ -410,9 +762,10 @@ void loop() {
     if (!failsafeActive) {
       Serial.println(F("[FAILSAFE] Sinyal Hilang! Memicu Failsafe."));
       failsafeActive = true;
-      radio.flush_tx();
+      NRF24L01_FlushTx();
       rxData.isArmed = 0;
       rxData.throttle = 0;
+      currentThrottle = 0;
 
       esc1.detach(); esc2.detach();
       escsAttached = false;
@@ -422,11 +775,13 @@ void loop() {
       if (rxData.auxFlag == 4) {
         digitalWrite(PIN_MOTOR_1, LOW);
         digitalWrite(PIN_MOTOR_2, AUX2_AKTIF_LOW ? HIGH : LOW);
+        digitalWrite(PIN_BUZZER, LOW); // Matikan lampu belakang/rem saat failsafe
         sedangPulsaAux2 = false;
-        remSedangNyala = false;
-        escJalanSebelumnya = false;
-        noTone(PIN_BUZZER);
-        digitalWrite(PIN_BUZZER, LOW);
+        sedangRem = false;
+        escSebelumnyaJalan = false;
+        gigiMundur = false;
+        remDarurat = false;
+        aux1DimAktif = false;
         servo3.writeMicroseconds(STEER_CENTER_US);
 
         if (ESC_AUTO_DETACH) {
@@ -449,13 +804,12 @@ void loop() {
     }
     txTelem.failsafeActive = 1;
 
-    // Lost Model Finder khusus Pesawat (Mode 1-3); di Mode 4 Pin D8 adalah Lampu Belakang
+    // Lost Model Finder: Hanya aktif untuk Pesawat (1x bip panjang tiap 2 detik)
     if (rxData.auxFlag != 4) {
       if (currentMillis - lastRecvTime > 15000) {
-        if ((currentMillis % 2000) < 300) tone(PIN_BUZZER, 2500);
-        else noTone(PIN_BUZZER);
+        bunyikanBuzzerRX((currentMillis % 2000) < 300);
       } else {
-        noTone(PIN_BUZZER);
+        bunyikanBuzzerRX(false);
       }
     }
   }
@@ -464,153 +818,206 @@ void loop() {
   if (!failsafeActive) {
 
     // ========================================================================
-    // JALUR MODE 4: MOBIL / PERAHU RC PROPO, AUX & LAMPU BELAKANG/REM (D8)
+    // JALUR MODE 4: MOBIL / PERAHU RC PROPO, AUX & LAMPU BELAKANG/REM
     // ========================================================================
-    if (rxData.auxFlag == 4) {
+    // --- Ganti isi blok if (rxData.auxFlag == 4) di Bagian 8C ---
+if (rxData.auxFlag == 4) {
+  if (escsAttached) {
+    esc1.detach(); esc2.detach();
+    pinMode(PIN_MOTOR_1, OUTPUT);
+    pinMode(PIN_MOTOR_2, OUTPUT);
+    escsAttached = false;
+  }
 
-      // 1. Bebaskan Pin 5 & 6 dari library Servo untuk dipakai AUX1 & AUX2
-      if (escsAttached) {
-        esc1.detach(); esc2.detach();
-        pinMode(PIN_MOTOR_1, OUTPUT);
-        pinMode(PIN_MOTOR_2, OUTPUT);
-        escsAttached = false;
-      }
-
-      // 2. KENDALI SETIR (EPA MIKRODETIK)
-      int steerInput = STEER_REVERSE ? -rxData.aileron : rxData.aileron;
-      int outS3 = STEER_CENTER_US;
-
-      if (steerInput < 0) {
-        outS3 = map(steerInput, -127, 0, STEER_MIN_US, STEER_CENTER_US);
-      } else {
-        outS3 = map(steerInput, 0, 127, STEER_CENTER_US, STEER_MAX_US);
-      }
-      outS3 = constrain(outS3, 1000, 2000);
-
-      // 3. KENDALI ESC MAJU-MUNDUR (3 TAHAP: INPUT -> KURVA EXPO INTEGER -> MAPPING)
-      bool escJalan = false;
-      int outS4 = ESC_CENTER_US;
-
-      if (rxData.isArmed == 1 && abs(rxData.elevator) >= ESC_DEADZONE) {
-        escJalan = true;
-        int elevIn = ESC_REVERSE ? -rxData.elevator : rxData.elevator;
-
-        // Tahap 1: Hilangkan offset deadzone agar gerak efektif mulai halus dari 0 s/d maxMag
-        const long maxMag = 127 - ESC_DEADZONE;
-        long mag = constrain(abs(elevIn), ESC_DEADZONE, 127) - ESC_DEADZONE;
-        long expoMag = mag;
-
-        // Tahap 2: Pembentuk Kurva Expo Kubik Murni Integer (Aktif hanya jika ESC_EXPO_PERSEN > 0)
-        #if ESC_EXPO_PERSEN > 0
-          long cubic = (mag * mag * mag) / (maxMag * maxMag);
-          expoMag = ((mag * (100 - ESC_EXPO_PERSEN)) + (cubic * ESC_EXPO_PERSEN)) / 100;
-        #endif
-
-        // Tahap 3: Petakan hasil kurva ke lebar pulsa mikrodetik ESC
-        if (elevIn > 0) {
-          outS4 = map(expoMag, 0, maxMag, ESC_CENTER_US, ESC_MAX_US);
-        } else {
-          outS4 = map(expoMag, 0, maxMag, ESC_CENTER_US, ESC_MIN_US);
-        }
-        outS4 = constrain(outS4, 1000, 2000);
-      }
-
-      // 3b. DETEKSI REM OTOMATIS (TRANSISI JALAN -> BERHENTI)
-      if (escJalan) {
-        remSedangNyala = false;
-      } else if (escJalanSebelumnya) {
-        remSedangNyala = true;
-        waktuRemAktif = currentMillis;
-      }
-      escJalanSebelumnya = escJalan;
-
-      if (remSedangNyala && (currentMillis - waktuRemAktif >= REM_DURASI_MS)) {
-        remSedangNyala = false;
-      }
-
-      // 4. PEMBACAAN PEMICU AUX (STIK KIRI)
-      bool pemicuAux2       = (rxData.throttle > 180); // Stik kiri atas -> AUX2 (Musik)
-      bool resetAux2        = (rxData.throttle < 70);  // Stik kiri bawah -> Reset AUX2
-      bool pemicuAux1Toggle = (rxData.rudder > 80);    // Stik kiri kanan -> Toggle AUX1 (Lampu)
-      bool resetAux1Toggle  = (rxData.rudder < 30);    // Stik kiri tengah -> Reset Toggle AUX1
-      bool pemicuAux1Kedip  = (rxData.rudder < -80);   // Stik kiri kiri -> Tahan Dim/Kedip AUX1
-
-      // 5. EKSEKUSI AUX2 (PIN D6) - TETAP AKTIF SAAT DISARMED
-      if (AUX2_MODE_PULSA) {
-        if (pemicuAux2 && !kunciAux2) {
-          kunciAux2 = true;
-          sedangPulsaAux2 = true;
-          waktuPulsaAux2 = currentMillis;
-          digitalWrite(PIN_MOTOR_2, AUX2_AKTIF_LOW ? LOW : HIGH);
-        } else if (resetAux2) {
-          kunciAux2 = false;
-        }
-
-        if (sedangPulsaAux2 && (currentMillis - waktuPulsaAux2 >= AUX2_DURASI_MS)) {
-          sedangPulsaAux2 = false;
-          digitalWrite(PIN_MOTOR_2, AUX2_AKTIF_LOW ? HIGH : LOW);
-        }
-      } else {
-        if (pemicuAux2)      digitalWrite(PIN_MOTOR_2, AUX2_AKTIF_LOW ? LOW : HIGH);
-        else if (resetAux2)  digitalWrite(PIN_MOTOR_2, AUX2_AKTIF_LOW ? HIGH : LOW);
-      }
-
-      // 6. EKSEKUSI AUX1 (PIN D5: LAMPU DEPAN & DIM) - TETAP AKTIF SAAT DISARMED
-      if (pemicuAux1Toggle && !kunciAux1Toggle) {
-        aux1Nyala = !aux1Nyala;
-        kunciAux1Toggle = true;
-      } else if (resetAux1Toggle) {
-        kunciAux1Toggle = false;
-      }
-
-      if (pemicuAux1Kedip) {
-        if (currentMillis - waktuKedipAux1 >= AUX1_KEDIP_MS) {
-          waktuKedipAux1 = currentMillis;
-          statusKedipAux1 = !statusKedipAux1;
-        }
-        digitalWrite(PIN_MOTOR_1, statusKedipAux1 ? HIGH : LOW);
-      } else {
-        digitalWrite(PIN_MOTOR_1, aux1Nyala ? HIGH : LOW);
-      }
-
-      // 7. EKSEKUSI LAMPU BELAKANG & REM (PIN D8 - PRIORITAS: REM > LAMPU KOTA > MATI)
-      if (remSedangNyala) {
-        // Prioritas 1: Rem 1 detik -> 100% terang (aktif meski lampu depan mati)
-        digitalWrite(PIN_BUZZER, HIGH);
-      } else if (aux1Nyala) {
-        // Prioritas 2: Ikut lampu depan -> Redup via Software PWM (~488 Hz, bebas konflik Timer)
-        const uint16_t pwmBatas = (2048UL * LAMPU_KOTA_REDUP) / 100;
-        digitalWrite(PIN_BUZZER, ((micros() & 2047) < pwmBatas) ? HIGH : LOW);
-      } else {
-        // Prioritas 3: Lampu depan mati & tidak mengerem -> Padam
-        digitalWrite(PIN_BUZZER, LOW);
-      }
-
-      // 8. UPDATE SERVO SETIR & ESC MAJU-MUNDUR
-      servo3.writeMicroseconds(outS3);
-
-      if (escJalan) {
-        if (!servo4.attached()) servo4.attach(PIN_SERVO_4);
-        servo4.writeMicroseconds(outS4);
-      } else {
-        if (ESC_AUTO_DETACH) {
-          if (servo4.attached()) {
-            servo4.detach();
-            pinMode(PIN_SERVO_4, OUTPUT);
-            digitalWrite(PIN_SERVO_4, LOW);
-          }
-        } else {
-          if (!servo4.attached()) servo4.attach(PIN_SERVO_4);
-          servo4.writeMicroseconds(ESC_CENTER_US);
-        }
-      }
-
+  // 1. Baca status baterai mobil (jika saklar aktif)
+  bool lowBattAktif = false;
+  #if ALARM_BATT_MOBIL == true
+    uint16_t mvBatt = map(analogRead(PIN_VBATT), 0, 1023, 0, BATT_MAX_MV);
+    if (mvBatt <= LOW_BATT_1S_MV) {
+      if (lowBattTimer == 0) lowBattTimer = currentMillis;
+      if (currentMillis - lowBattTimer >= 2000UL) lowBattAktif = true;
+    } else {
+      lowBattTimer = 0;
+      lowBattAktif = false;
     }
+  #endif
+
+  // 2. Perseneling D/R & Rem Darurat via Elevator (-127..+127)
+  bool gasDiNol = (rxData.throttle < THR_MOBIL_DEADZONE);
+
+  // Lepas kunci Rem Darurat hanya setelah tuas Throttle diturunkan ke nol
+  if (remDarurat && gasDiNol) {
+    remDarurat = false;
+  }
+
+  // Rem Darurat: sedang melaju (gas >= deadzone) lalu Elevator ditarik < -GEAR_SHIFT_THRESH
+  if (!gasDiNol && rxData.elevator < -GEAR_SHIFT_THRESH) {
+    remDarurat = true;
+  }
+
+  // Pindah Gigi D / R: hanya diizinkan saat gas di posisi nol
+  if (gasDiNol && !remDarurat) {
+    if (rxData.elevator > GEAR_SHIFT_THRESH) {
+      gigiMundur = false; // Gigi Maju (D)
+    } else if (rxData.elevator < -GEAR_SHIFT_THRESH) {
+      gigiMundur = true;  // Gigi Mundur (R)
+    }
+  }
+
+  // 3. Setir Kemudi (Aileron -> Pin D4)
+  int steerInput = STEER_REVERSE ? -rxData.aileron : rxData.aileron;
+  int outS3 = (steerInput < 0)
+    ? map(steerInput, -127, 0, STEER_MIN_US, STEER_CENTER_US)
+    : map(steerInput, 0, 127, STEER_CENTER_US, STEER_MAX_US);
+  outS3 = constrain(outS3, 1000, 2000);
+
+  // 4. Gas Maju/Mundur via Throttle (0..255 -> Pin D7)
+  bool escJalan = false;
+  int outS4 = ESC_CENTER_US;
+
+  if (rxData.isArmed == 1 && !remDarurat && !gasDiNol) {
+    escJalan = true;
+    const long maxMag = 255 - THR_MOBIL_DEADZONE;
+    long mag = constrain((long)rxData.throttle, (long)THR_MOBIL_DEADZONE, 255L) - THR_MOBIL_DEADZONE;
+    long expoMag = mag;
+
+    #if ESC_EXPO_PERSEN > 0
+      long cubic = (mag * mag * mag) / (maxMag * maxMag);
+      expoMag = ((mag * (100L - ESC_EXPO_PERSEN)) + (cubic * ESC_EXPO_PERSEN)) / 100L;
+    #endif
+
+    if (!gigiMundur) {
+      int dir = ESC_REVERSE ? -1 : 1;
+      outS4 = (dir > 0)
+        ? map(expoMag, 0, maxMag, ESC_CENTER_US, ESC_MAX_US)
+        : map(expoMag, 0, maxMag, ESC_CENTER_US, ESC_MIN_US);
+    } else {
+      int dir = ESC_REVERSE ? -1 : 1;
+      outS4 = (dir > 0)
+        ? map(expoMag, 0, maxMag, ESC_CENTER_US, ESC_MIN_US)
+        : map(expoMag, 0, maxMag, ESC_CENTER_US, ESC_MAX_US);
+    }
+    outS4 = constrain(outS4, 1000, 2000);
+  }
+
+  // 5. Deteksi Rem Normal (nyala terang REM_DURASI_MS setelah lepas gas saat bergerak)
+  if (escJalan) {
+    sedangRem = false;
+  } else if (escSebelumnyaJalan) {
+    sedangRem = true;
+    waktuMulaiRem = currentMillis;
+  }
+  escSebelumnyaJalan = escJalan;
+  if (sedangRem && (currentMillis - waktuMulaiRem >= REM_DURASI_MS)) {
+    sedangRem = false;
+  }
+
+  // 6. Rudder Kiri (< -80): Khusus AUX2 (Musik/Klakson, Pin D6) - tetap aktif saat Disarmed
+  static bool aux2SaklarNyala = false;
+  if (rxData.rudder < -80) {
+    if (!kunciAux2Rudder && (currentMillis - waktuTerakhirAux2 >= AUX2_COOLDOWN_MS)) {
+      kunciAux2Rudder = true;
+      waktuTerakhirAux2 = currentMillis;
+      if (AUX2_MODE_PULSA) {
+        sedangPulsaAux2 = true;
+        waktuPulsaAux2 = currentMillis;
+        digitalWrite(PIN_MOTOR_2, AUX2_AKTIF_LOW ? LOW : HIGH);
+      } else {
+        aux2SaklarNyala = !aux2SaklarNyala;
+        digitalWrite(PIN_MOTOR_2, aux2SaklarNyala ? (AUX2_AKTIF_LOW ? LOW : HIGH)
+                                                  : (AUX2_AKTIF_LOW ? HIGH : LOW));
+      }
+    }
+  } else if (rxData.rudder > -30) {
+    kunciAux2Rudder = false;
+  }
+
+  if (AUX2_MODE_PULSA && sedangPulsaAux2 && (currentMillis - waktuPulsaAux2 >= AUX2_DURASI_MS)) {
+    sedangPulsaAux2 = false;
+    digitalWrite(PIN_MOTOR_2, AUX2_AKTIF_LOW ? HIGH : LOW);
+  }
+
+  // 7. Rudder Kanan (> 80): Toggle Lampu (sentak < 350ms) & Dim (tahan >= 350ms) di Pin D5
+  if (rxData.rudder > 80) {
+    if (!aux1RTahanAktif) {
+      aux1RTahanAktif = true;
+      waktuMulaiAux1R = currentMillis;
+      aux1DimAktif = false;
+    } else if (!aux1DimAktif && (currentMillis - waktuMulaiAux1R >= AUX1_HOLD_DIM_MS)) {
+      aux1DimAktif = true;
+      waktuKedipAux1 = currentMillis;
+      statusKedipAux1 = true;
+    }
+  } else if (rxData.rudder < 30 && aux1RTahanAktif) {
+    if (!aux1DimAktif && (currentMillis - waktuMulaiAux1R < AUX1_HOLD_DIM_MS)) {
+      aux1Nyala = !aux1Nyala; // Sentak singkat -> Toggle ON/OFF lampu
+    }
+    aux1RTahanAktif = false;
+    aux1DimAktif = false;
+    statusKedipAux1 = false;
+  }
+
+  if (aux1DimAktif) {
+    if (currentMillis - waktuKedipAux1 >= AUX1_KEDIP_MS) {
+      waktuKedipAux1 = currentMillis;
+      statusKedipAux1 = !statusKedipAux1;
+    }
+    digitalWrite(PIN_MOTOR_1, statusKedipAux1 ? HIGH : LOW);
+  } else {
+    digitalWrite(PIN_MOTOR_1, aux1Nyala ? HIGH : LOW);
+  }
+
+  // 8. Lampu Belakang Pin D8 (Prioritas: #1 Low Batt Kedip Cepat, #2 Rem, #3 Mundur Breathing, #4 Kota Redup)
+  if (lowBattAktif) {
+    digitalWrite(PIN_BUZZER, ((currentMillis % 200UL) < 100UL) ? HIGH : LOW);
+  } else if (remDarurat || sedangRem) {
+    digitalWrite(PIN_BUZZER, HIGH);
+  } else if (gigiMundur) {
+    // Gelombang segitiga halus (~1.4 detik) redup-nyala natural lewat soft-PWM
+    uint16_t phase = currentMillis % REV_BREATHE_PERIOD_MS;
+    uint16_t half  = REV_BREATHE_PERIOD_MS / 2;
+    uint8_t dutyPct = (phase < half)
+      ? map(phase, 0, half, 5, 95)
+      : map(phase, half, REV_BREATHE_PERIOD_MS, 95, 5);
+    const uint16_t onTimeUs = (4096UL * dutyPct) / 100;
+    digitalWrite(PIN_BUZZER, ((micros() & 4095) < onTimeUs) ? HIGH : LOW);
+  } else if (aux1Nyala) {
+    const uint16_t onTimeUs = (4096UL * LAMPU_BELAKANG_REDUP) / 100;
+    digitalWrite(PIN_BUZZER, ((micros() & 4095) < onTimeUs) ? HIGH : LOW);
+  } else {
+    digitalWrite(PIN_BUZZER, LOW);
+  }
+
+  // 9. Update Servo Setir & ESC
+  servo3.writeMicroseconds(outS3);
+  if (escJalan) {
+    if (!servo4.attached()) servo4.attach(PIN_SERVO_4);
+    servo4.writeMicroseconds(outS4);
+  } else {
+    if (ESC_AUTO_DETACH) {
+      if (servo4.attached()) {
+        servo4.detach();
+        pinMode(PIN_SERVO_4, OUTPUT);
+        digitalWrite(PIN_SERVO_4, LOW);
+      }
+    } else {
+      if (!servo4.attached()) servo4.attach(PIN_SERVO_4);
+      servo4.writeMicroseconds(ESC_CENTER_US);
+    }
+  }
+}
     // ========================================================================
     // JALUR MODE 1, 2, DAN 3: PESAWAT RC (UTUH & TERISOLASI)
     // ========================================================================
     else {
-      digitalWrite(PIN_BUZZER, LOW); // Pastikan buzzer diam saat pesawat terkendali normal
+      // Alarm Low Battery lokal di pesawat (Pola: bip-bip 2x tiap 2 detik, beda dengan Finder)
+      if (txTelem.batteryStatus == 1) {
+        unsigned int siklus = currentMillis % 2000;
+        bool bunyiLowBatt = (siklus < 120) || (siklus >= 220 && siklus < 340);
+        bunyikanBuzzerRX(bunyiLowBatt);
+      } else {
+        bunyikanBuzzerRX(false);
+      }
 
       // 1. Throttle Slew-Rate Limiter
       int targetThrottle = rxData.isArmed ? rxData.throttle : 0;
@@ -629,54 +1036,58 @@ void loop() {
         currentThrottle = targetThrottle;
       }
 
+      // 2. Mixer Aerodinamika & Kontrol Reverse Sumbu (Aktif walau gas nol / gliding)
+      int elevIn = ELEV_REVERSE ? -rxData.elevator : rxData.elevator;
+      int ailIn  = AIL_REVERSE  ? -rxData.aileron  : rxData.aileron;
+
       int outM1 = 0, outM2 = 0;
       int outS3 = 90, outS4 = 90;
 
-      // 2. Throttle Deadband Lock & Mixer Aerodinamika
-      if (currentThrottle < 10) {
-        outM1 = 0;
-        outM2 = 0;
-        outS3 = map(rxData.elevator, -127, 127, 45, 135);
-        outS4 = map(rxData.aileron, -127, 127, 45, 135);
-      } else {
-        switch (rxData.auxFlag) {
-          case 1: // NORMAL
+      switch (rxData.auxFlag) {
+        case 1: // PESAWAT NORMAL (Elevator + Aileron)
+          if (currentThrottle >= 10) {
             outM1 = currentThrottle;
             outM2 = currentThrottle;
-            outS3 = map(rxData.elevator, -127, 127, 45, 135);
-            outS4 = map(rxData.aileron, -127, 127, 45, 135);
-            break;
+          }
+          outS3 = map(elevIn, -127, 127, 45, 135);
+          outS4 = map(ailIn,  -127, 127, 45, 135);
+          break;
 
-          case 2: // DIFERENSIAL PROPORTIONAL (Expo + Kompensasi Gas Penuh + Anti-Stall)
-            {
-              long ailInput = rxData.aileron;
-              int16_t ailExpo = (ailInput + ((ailInput * abs(ailInput)) / 127)) / 2;
-              int16_t maxDiff = ((currentThrottle * 70) / 100) + 15;
-              int16_t diff = (ailExpo * maxDiff) / 127;
+        case 2: // DIFERENSIAL PROPORTIONAL (Expo + Kompensasi Gas Penuh + Anti-Stall)
+          if (currentThrottle >= 10) {
+            long diffInput = DIFF_REVERSE ? -rxData.aileron : rxData.aileron;
+            int16_t ailExpo = (diffInput + ((diffInput * abs(diffInput)) / 127)) / 2;
+            int16_t maxDiff = ((currentThrottle * 70) / 100) + 15;
+            int16_t diff = (ailExpo * maxDiff) / 127;
 
-              outM1 = currentThrottle + diff;
-              outM2 = currentThrottle - diff;
+            outM1 = currentThrottle + diff;
+            outM2 = currentThrottle - diff;
 
-              if (outM1 > 255) { outM2 -= (outM1 - 255); outM1 = 255; }
-              if (outM2 > 255) { outM1 -= (outM2 - 255); outM2 = 255; }
+            if (outM1 > 255) { outM2 -= (outM1 - 255); outM1 = 255; }
+            if (outM2 > 255) { outM1 -= (outM2 - 255); outM2 = 255; }
 
-              if (currentThrottle > 25) {
-                if (outM1 < 15) outM1 = 15;
-                if (outM2 < 15) outM2 = 15;
-              }
-              outS3 = 90;
-              outS4 = 90;
+            if (currentThrottle > 25) {
+              if (outM1 < 15) outM1 = 15;
+              if (outM2 < 15) outM2 = 15;
             }
-            break;
+          }
+          outS3 = 90;
+          outS4 = 90;
+          break;
 
-          case 3: // V-TAIL / ELEVON
+        case 3: // V-TAIL / ELEVON (Mixer tetap bekerja saat gas nol untuk cek darat & gliding)
+          if (currentThrottle >= 10) {
             outM1 = currentThrottle;
             outM2 = currentThrottle;
-            outS3 = map(rxData.elevator + rxData.aileron, -254, 254, 45, 135);
-            outS4 = map(rxData.elevator - rxData.aileron, -254, 254, 45, 135);
-            break;
-        }
+          }
+          outS3 = map(elevIn + ailIn, -254, 254, 45, 135);
+          outS4 = map(elevIn - ailIn, -254, 254, 45, 135);
+          break;
       }
+
+      // Pembalik arah putar fisik Servo 3 (D4) & Servo 4 (D7)
+      if (SERVO3_REVERSE) outS3 = 180 - outS3;
+      if (SERVO4_REVERSE) outS4 = 180 - outS4;
 
       outM1 = constrain(outM1, 0, 255);
       outM2 = constrain(outM2, 0, 255);
